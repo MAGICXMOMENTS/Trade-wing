@@ -43,53 +43,112 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
         var lastError: Exception? = null
         for ((index, candidate) in candidates.withIndex()) {
             try {
-                var payload = executeChartRequest(
-                    yahooSymbol = candidate,
-                    displaySymbol = symbol,
-                    exchange = exchange,
-                    timeframe = timeframe
-                )
-                when {
-                    (timeframe == ChartTimeframe.D1 || timeframe == ChartTimeframe.MIN1) && payload.bars.size < 6 -> {
-                        try {
-                            val twoDay = executeChartRequest(
-                                yahooSymbol = candidate,
-                                displaySymbol = symbol,
-                                exchange = exchange,
-                                timeframe = timeframe,
-                                rangeOverride = "2d"
-                            )
-                            if (twoDay.bars.size > payload.bars.size) {
-                                val cap = if (timeframe == ChartTimeframe.MIN1) 390 else 78
-                                payload = twoDay.copy(bars = twoDay.bars.takeLast(cap))
+                var payload = when (timeframe) {
+                    ChartTimeframe.D1, ChartTimeframe.MIN1 -> {
+                        var best: HistoricalChartPayload? = null
+                        var firstErr: Exception? = null
+                        for (candidateRange in listOf("1d", "2d", "5d")) {
+                            try {
+                                val attempt = executeChartRequest(
+                                    yahooSymbol = candidate,
+                                    displaySymbol = symbol,
+                                    exchange = exchange,
+                                    timeframe = timeframe,
+                                    rangeOverride = candidateRange
+                                )
+                                if (best == null || attempt.bars.size > best.bars.size) {
+                                    best = attempt
+                                }
+                                if (attempt.bars.size >= 6) {
+                                    best = attempt
+                                    break
+                                }
+                            } catch (e: Exception) {
+                                if (firstErr == null) firstErr = e
+                                val isEmptyBars = e.message.orEmpty().contains("Historical bars empty", ignoreCase = true)
+                                if (!isEmptyBars || candidateRange == "5d") {
+                                    if (best == null) throw (if (isEmptyBars) firstErr else e)
+                                }
                             }
-                        } catch (_: Exception) { }
+                        }
+                        val resolved = best ?: throw (firstErr ?: IllegalStateException("Historical bars empty for $candidate"))
+                        resolved.copy(bars = sliceLatestTradingSession(resolved.bars, timeframe))
                     }
-                    timeframe == ChartTimeframe.YTD && payload.bars.size < 5 -> {
-                        try {
-                            val oneMo = executeChartRequest(
+                    ChartTimeframe.YTD -> {
+                        val primary = try {
+                            executeChartRequest(
                                 yahooSymbol = candidate,
                                 displaySymbol = symbol,
                                 exchange = exchange,
-                                timeframe = timeframe,
-                                rangeOverride = "1mo"
+                                timeframe = timeframe
                             )
-                            if (oneMo.bars.size > payload.bars.size) payload = oneMo
-                        } catch (_: Exception) { }
+                        } catch (e: Exception) {
+                            if (e.message.orEmpty().contains("Historical bars empty", ignoreCase = true)) null else throw e
+                        }
+                        if (primary != null && primary.bars.size >= 2) {
+                            primary
+                        } else {
+                            val oneMo = runCatching {
+                                executeChartRequest(
+                                    yahooSymbol = candidate,
+                                    displaySymbol = symbol,
+                                    exchange = exchange,
+                                    timeframe = timeframe,
+                                    rangeOverride = "1mo"
+                                )
+                            }.getOrNull()
+                            when {
+                                oneMo != null && oneMo.bars.size > (primary?.bars?.size ?: 0) -> oneMo
+                                primary != null -> primary
+                                else -> throw IllegalStateException("Historical bars empty for $candidate")
+                            }
+                        }
                     }
-                    timeframe == ChartTimeframe.MAX && payload.bars.size < 18 -> {
-                        try {
-                            val weekly = executeChartRequest(
-                                yahooSymbol = candidate,
-                                displaySymbol = symbol,
-                                exchange = exchange,
-                                timeframe = timeframe,
-                                rangeOverride = "max",
-                                intervalOverride = "1wk"
-                            )
-                            if (weekly.bars.size > payload.bars.size) payload = weekly
-                        } catch (_: Exception) { }
+                    ChartTimeframe.MAX -> {
+                        var best = executeChartRequest(
+                            yahooSymbol = candidate,
+                            displaySymbol = symbol,
+                            exchange = exchange,
+                            timeframe = timeframe
+                        )
+                        if (best.bars.size < 18) {
+                            val weekly = runCatching {
+                                executeChartRequest(
+                                    yahooSymbol = candidate,
+                                    displaySymbol = symbol,
+                                    exchange = exchange,
+                                    timeframe = timeframe,
+                                    rangeOverride = "max",
+                                    intervalOverride = "1wk"
+                                )
+                            }.getOrNull()
+                            if (weekly != null && weekly.bars.size > best.bars.size) {
+                                best = weekly
+                            }
+                        }
+                        if (best.bars.size < 8) {
+                            val daily = runCatching {
+                                executeChartRequest(
+                                    yahooSymbol = candidate,
+                                    displaySymbol = symbol,
+                                    exchange = exchange,
+                                    timeframe = timeframe,
+                                    rangeOverride = "max",
+                                    intervalOverride = "1d"
+                                )
+                            }.getOrNull()
+                            if (daily != null && daily.bars.size > best.bars.size) {
+                                best = daily
+                            }
+                        }
+                        best
                     }
+                    else -> executeChartRequest(
+                        yahooSymbol = candidate,
+                        displaySymbol = symbol,
+                        exchange = exchange,
+                        timeframe = timeframe
+                    )
                 }
                 if (timeframe.aggregateGroupSize > 1) {
                     payload = payload.copy(bars = aggregateBars(payload.bars, timeframe.aggregateGroupSize))
@@ -371,12 +430,30 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
             }
         }
 
+        fun sliceLatestTradingSession(bars: List<OhlcvBar>, timeframe: ChartTimeframe): List<OhlcvBar> {
+            if (bars.size <= 1) return bars
+            val cap = if (timeframe == ChartTimeframe.MIN1) 960 else 288
+            for (i in bars.lastIndex downTo 1) {
+                if ((bars[i].timestampSec - bars[i - 1].timestampSec) >= 14_400L) {
+                    return bars.subList(i, bars.size).takeLast(cap)
+                }
+            }
+            val firstTs = bars.first().timestampSec
+            val lastTs = bars.last().timestampSec
+            if ((lastTs - firstTs) > 86_400L) {
+                val maxWindowSec = if (timeframe == ChartTimeframe.MIN1) 36_000L else 86_400L
+                val windowed = bars.filter { it.timestampSec >= lastTs - maxWindowSec }
+                if (windowed.size >= 6) return windowed.takeLast(cap)
+            }
+            return bars.takeLast(cap)
+        }
+
         fun aggregateBars(bars: List<OhlcvBar>, groupSize: Int): List<OhlcvBar> {
             if (groupSize <= 1 || bars.size <= 1) return bars
             val result = mutableListOf<OhlcvBar>()
             val bucket = mutableListOf<OhlcvBar>()
             for (bar in bars) {
-                val sessionBreak = bucket.isNotEmpty() && (bar.timestampSec - bucket.last().timestampSec) >= 10_800L
+                val sessionBreak = bucket.isNotEmpty() && (bar.timestampSec - bucket.last().timestampSec) >= 18_000L
                 if (sessionBreak || bucket.size >= groupSize) {
                     result.add(
                         OhlcvBar(

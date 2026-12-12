@@ -240,7 +240,7 @@ fun FullScreenTradingViewTerminal(
     var showIndicatorsDrawer by remember { mutableStateOf(false) }
     var showSymbolSwitcher by remember { mutableStateOf(false) }
     var activeDrawingTool by remember { mutableStateOf(ChartDrawingTool.CURSOR_PAN) }
-    var drawingHint by remember { mutableStateOf<String?>(null) }
+    var drawingHint by remember(q.symbol, q.exchange, bundle.timeframe) { mutableStateOf<String?>(null) }
     var activeDockTab by remember { mutableStateOf(ProDockTab.MAX_CHART) }
     var showLandscapeDockBar by remember { mutableStateOf(false) }
 
@@ -252,21 +252,65 @@ fun FullScreenTradingViewTerminal(
 
     // Live Trade R:R Planner State synced with Chart Long/Short Risk Box
     var showPositionBoxOnChart by remember { mutableStateOf(false) }
-    var plannerIsLong by remember(q.symbol) { mutableStateOf(predictedUp) }
+    var plannerIsLong by remember(q.symbol, q.exchange, bundle.timeframe) { mutableStateOf(predictedUp) }
     var capitalText by remember(q.symbol, riskProfile.accountCapital) {
         mutableStateOf(String.format(Locale.US, "%.0f", riskProfile.accountCapital.coerceAtLeast(1000.0)))
     }
     var riskPctText by remember(q.symbol, riskProfile.defaultRiskPerTradePct) {
         mutableStateOf(String.format(Locale.US, "%.1f", riskProfile.defaultRiskPerTradePct.coerceIn(0.2, 10.0)))
     }
-    var entryText by remember(q.symbol, q.exchange) {
+    val initialRiskDist = abs(tech.currentPrice - tech.stopLossLevel)
+        .coerceAtLeast(tech.atr14 * 1.2)
+        .coerceAtLeast(tech.currentPrice * 0.002)
+    val initialRewardDist = abs(tech.takeProfit1 - tech.currentPrice)
+        .coerceAtLeast(initialRiskDist * 1.5)
+    var entryText by remember(q.symbol, q.exchange, bundle.timeframe) {
         mutableStateOf(formatAssetNumber(tech.currentPrice, q.exchange, q.symbol))
     }
-    var stopLossText by remember(q.symbol, q.exchange) {
-        mutableStateOf(formatAssetNumber(tech.stopLossLevel, q.exchange, q.symbol))
+    var stopLossText by remember(q.symbol, q.exchange, bundle.timeframe) {
+        val sl = if (predictedUp) {
+            if (tech.stopLossLevel > 0.0 && tech.stopLossLevel < tech.currentPrice) tech.stopLossLevel
+            else (tech.currentPrice - initialRiskDist).coerceAtLeast(1e-7)
+        } else {
+            if (tech.stopLossLevel > tech.currentPrice) tech.stopLossLevel
+            else tech.currentPrice + initialRiskDist
+        }
+        mutableStateOf(formatAssetNumber(sl, q.exchange, q.symbol))
     }
-    var targetText by remember(q.symbol, q.exchange) {
-        mutableStateOf(formatAssetNumber(tech.takeProfit1, q.exchange, q.symbol))
+    var targetText by remember(q.symbol, q.exchange, bundle.timeframe) {
+        val tp = if (predictedUp) {
+            if (tech.takeProfit1 > tech.currentPrice) tech.takeProfit1
+            else tech.currentPrice + initialRewardDist
+        } else {
+            if (tech.takeProfit1 > 0.0 && tech.takeProfit1 < tech.currentPrice) tech.takeProfit1
+            else (tech.currentPrice - initialRewardDist).coerceAtLeast(1e-7)
+        }
+        mutableStateOf(formatAssetNumber(tp, q.exchange, q.symbol))
+    }
+
+    fun togglePlannerDirection(isLong: Boolean) {
+        val ent = (entryText.toDoubleOrNull() ?: tech.currentPrice).coerceAtLeast(1e-7)
+        val curSl = stopLossText.toDoubleOrNull() ?: tech.stopLossLevel
+        val curTp = targetText.toDoubleOrNull() ?: tech.takeProfit1
+        val riskDist = abs(ent - curSl).coerceAtLeast(tech.atr14 * 0.8).coerceAtLeast(ent * 0.002)
+        val rewardDist = abs(curTp - ent).coerceAtLeast(riskDist * 1.5)
+        if (isLong != plannerIsLong || (isLong && (curSl >= ent || curTp <= ent)) || (!isLong && (curSl <= ent || curTp >= ent))) {
+            stopLossText = formatAssetNumber(
+                if (isLong) (ent - riskDist).coerceAtLeast(1e-7) else ent + riskDist,
+                q.exchange,
+                q.symbol
+            )
+            targetText = formatAssetNumber(
+                if (isLong) ent + rewardDist else (ent - rewardDist).coerceAtLeast(1e-7),
+                q.exchange,
+                q.symbol
+            )
+        }
+        plannerIsLong = isLong
+        showPositionBoxOnChart = true
+        if (activeDrawingTool == ChartDrawingTool.LONG_POSITION || activeDrawingTool == ChartDrawingTool.SHORT_POSITION) {
+            activeDrawingTool = if (isLong) ChartDrawingTool.LONG_POSITION else ChartDrawingTool.SHORT_POSITION
+        }
     }
 
     val livePositionOverlay = remember(
@@ -587,7 +631,8 @@ fun FullScreenTradingViewTerminal(
                             icon = Icons.Filled.BarChart,
                             selected = showVolumeBars,
                             accentColor = BullEmerald,
-                            onClick = { showVolumeBars = !showVolumeBars }
+                            onClick = { showVolumeBars = !showVolumeBars },
+                            modifier = Modifier.testTag("fullscreen_vol_toggle")
                         )
                         ToolActionChip(
                             label = "OSC",
@@ -677,7 +722,8 @@ fun FullScreenTradingViewTerminal(
                             icon = Icons.Filled.BarChart,
                             selected = showVolumeBars,
                             accentColor = BullEmerald,
-                            onClick = { showVolumeBars = !showVolumeBars }
+                            onClick = { showVolumeBars = !showVolumeBars },
+                            modifier = Modifier.testTag("fullscreen_vol_toggle")
                         )
                         ToolActionChip(
                             label = "OSC",
@@ -1067,7 +1113,7 @@ fun FullScreenTradingViewTerminal(
                                         isAiLoading = isAiLoading,
                                         riskProfile = riskProfile,
                                         plannerIsLong = plannerIsLong,
-                                        onToggleDirection = { isL -> plannerIsLong = isL; showPositionBoxOnChart = true },
+                                        onToggleDirection = ::togglePlannerDirection,
                                         capitalText = capitalText,
                                         onCapitalChange = { capitalText = it },
                                         riskPctText = riskPctText,
@@ -1293,7 +1339,7 @@ fun FullScreenTradingViewTerminal(
                                 isAiLoading = isAiLoading,
                                 riskProfile = riskProfile,
                                 plannerIsLong = plannerIsLong,
-                                onToggleDirection = { isL -> plannerIsLong = isL; showPositionBoxOnChart = true },
+                                onToggleDirection = ::togglePlannerDirection,
                                 capitalText = capitalText,
                                 onCapitalChange = { capitalText = it },
                                 riskPctText = riskPctText,

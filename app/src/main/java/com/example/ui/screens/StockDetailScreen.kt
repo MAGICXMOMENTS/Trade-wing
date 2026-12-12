@@ -306,6 +306,15 @@ fun StockDetailScreen(
                     item { LoadingCard("Fetching high-fidelity historical OHLCV & computing indicators...") }
                 }
                 is UiState.Error -> {
+                    item {
+                        SingleLineTimeframeBar(
+                            selectedCategory = selectedCategory,
+                            selectedTimeframe = selectedTimeframe,
+                            isChartLoading = isChartLoading,
+                            onSelectCategory = { selectedCategory = it },
+                            onSelectTimeframe = { viewModel.selectTimeframe(it) }
+                        )
+                    }
                     item { ErrorCard(state.message, onRetry = { viewModel.loadStockIntelligence(forceRefresh = true) }) }
                 }
                 is UiState.Success -> {

@@ -301,8 +301,6 @@ class MarketDataRepository {
         val rawSym = symbol.trim().uppercase()
         val parsedEx = if (rawSym.contains(':') && exchange.isBlank()) rawSym.substringBefore(':') else exchange.trim().uppercase()
         val cleanSymbol = rawSym.substringAfter(':')
-        val cacheKey = "${cleanSymbol}_${parsedEx}_${timeframe.label}"
-        val now = System.currentTimeMillis()
         val lookupSym = cleanSymbol.removeSuffix(".NS").removeSuffix(".BO")
         val initialEx = when {
             parsedEx.isNotBlank() -> parsedEx
@@ -310,6 +308,9 @@ class MarketDataRepository {
             cleanSymbol.endsWith(".BO") -> "BSE"
             else -> (quoteCache[cleanSymbol] ?: quoteCache[lookupSym])?.exchange?.trim()?.uppercase().orEmpty()
         }
+        val effectiveExKey = parsedEx.ifBlank { initialEx }
+        val cacheKey = "${cleanSymbol}_${effectiveExKey}_${timeframe.label}"
+        val now = System.currentTimeMillis()
         val initialClass = detectAssetClass(cleanSymbol, initialEx)
 
         val chartTtlMs = if (timeframe.isIntraday) 2_500L else 45_000L
@@ -317,7 +318,7 @@ class MarketDataRepository {
             chartCache[cacheKey]?.takeIf { now - it.first < chartTtlMs }?.second
         } else null
 
-        val dailyKey = "${cleanSymbol}_${parsedEx}_1Y_AUX"
+        val dailyKey = "${cleanSymbol}_${effectiveExKey}_1Y_AUX"
         val cachedAux = if (timeframe.isIntraday) {
             chartCache[dailyKey]?.takeIf { now - it.first < 180_000L }?.second
         } else null
@@ -365,7 +366,7 @@ class MarketDataRepository {
             val rawChartPayload = chartDef.await()
             val targetEx = initialEx.ifBlank { rawChartPayload.exchangeName.trim().uppercase() }
 
-            val analysisBars = if (rawChartPayload.bars.size < 60 && timeframe.isIntraday) {
+            val analysisBars = if (rawChartPayload.bars.size < 20 && timeframe.isIntraday) {
                 (cachedAux ?: auxDef?.await())?.bars ?: rawChartPayload.bars
             } else {
                 auxDef?.cancel()
@@ -502,6 +503,12 @@ class MarketDataRepository {
                 quoteCache[clean] = q
                 quoteCache[normalizeBaseTicker(clean)] = q
                 quoteCache[q.symbol.uppercase()] = q
+                if (q.exchange.isNotBlank()) {
+                    val qEx = q.exchange.uppercase()
+                    quoteCache["${clean}_$qEx"] = q
+                    quoteCache["${normalizeBaseTicker(clean)}_$qEx"] = q
+                    quoteCache["${q.symbol.uppercase()}_$qEx"] = q
+                }
                 RealtimeTickUpdate(
                     symbol = q.symbol.ifBlank { clean },
                     exchange = q.exchange.ifBlank { prefEx },

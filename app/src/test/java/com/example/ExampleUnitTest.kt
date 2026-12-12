@@ -396,4 +396,98 @@ class ExampleUnitTest {
     assertEquals(1_700_000_220L, patchedNew.last().timestampSec)
     assertEquals(1.0550, patchedNew.last().close, 1e-6)
   }
+
+  @Test
+  fun allFifteenTimeframes_haveAccurateIntervalsAndDateWindows() {
+    val expected = listOf(
+      ChartTimeframe.MIN1 to Triple("1d", "1m", "1"),
+      ChartTimeframe.MIN5 to Triple("5d", "5m", "5"),
+      ChartTimeframe.MIN15 to Triple("5d", "15m", "15"),
+      ChartTimeframe.MIN30 to Triple("1mo", "30m", "30"),
+      ChartTimeframe.H1 to Triple("1mo", "60m", "60"),
+      ChartTimeframe.H4 to Triple("3mo", "60m", "240"),
+      ChartTimeframe.D1 to Triple("1d", "5m", "5"),
+      ChartTimeframe.W1 to Triple("5d", "30m", "30"),
+      ChartTimeframe.M1 to Triple("1mo", "1d", "1D"),
+      ChartTimeframe.M3 to Triple("3mo", "1d", "1D"),
+      ChartTimeframe.M6 to Triple("6mo", "1d", "1D"),
+      ChartTimeframe.YTD to Triple("ytd", "1d", "1D"),
+      ChartTimeframe.Y1 to Triple("1y", "1d", "1D"),
+      ChartTimeframe.Y5 to Triple("5y", "1wk", "1W"),
+      ChartTimeframe.MAX to Triple("max", "1mo", "1M")
+    )
+    assertEquals(ChartTimeframe.entries.size, expected.size)
+    expected.forEach { (tf, spec) ->
+      assertEquals(spec.first, tf.yahooRange)
+      assertEquals(spec.second, tf.yahooInterval)
+      assertEquals(spec.third, RealtimeMarketStreamService.tvResolution(tf))
+    }
+
+    assertTrue(RealtimeMarketStreamService.requestedBarCount(ChartTimeframe.D1) >= 288)
+    assertTrue(RealtimeMarketStreamService.requestedBarCount(ChartTimeframe.W1) >= 336)
+    assertTrue(RealtimeMarketStreamService.requestedBarCount(ChartTimeframe.M3) >= 92)
+    assertTrue(RealtimeMarketStreamService.requestedBarCount(ChartTimeframe.M6) >= 184)
+    assertTrue(RealtimeMarketStreamService.requestedBarCount(ChartTimeframe.YTD) >= 366)
+    assertTrue(RealtimeMarketStreamService.requestedBarCount(ChartTimeframe.Y1) >= 366)
+
+    // Multi-day equity session slicing keeps only the latest session after an overnight >= 4h gap
+    val day1Start = 1_700_000_000L
+    val day1Bars = (0 until 10).map { i ->
+      OhlcvBar(day1Start + i * 300L, 100.0, 101.0, 99.0, 100.5, 100L)
+    }
+    val day2Start = day1Start + 18L * 3600L
+    val day2Bars = (0 until 8).map { i ->
+      OhlcvBar(day2Start + i * 300L, 102.0, 103.0, 101.0, 102.5, 120L)
+    }
+    val equitySliced = YahooFinanceApiService.sliceLatestTradingSession(day1Bars + day2Bars, ChartTimeframe.D1)
+    assertEquals(8, equitySliced.size)
+    assertEquals(day2Start, equitySliced.first().timestampSec)
+
+    // Continuous 24h asset D1 slicing keeps the latest 24h window (<= 289 5m bars)
+    val continuousBars = (0 until 600).map { i ->
+      OhlcvBar(day1Start + i * 300L, 50_000.0, 50_100.0, 49_900.0, 50_050.0, 10L)
+    }
+    val cryptoD1Sliced = YahooFinanceApiService.sliceLatestTradingSession(continuousBars, ChartTimeframe.D1)
+    assertTrue(cryptoD1Sliced.size in 288..289)
+    assertEquals(continuousBars.last().timestampSec, cryptoD1Sliced.last().timestampSec)
+
+    // YTD filtering cuts off prior-year bars while preserving Jan 1 onward
+    val jan1_2026Utc = 1_767_225_600L // 2026-01-01T00:00:00Z
+    val prevYearBars = (-10..-1).map { d ->
+      OhlcvBar(jan1_2026Utc + d * 86_400L, 100.0, 102.0, 99.0, 101.0, 1000L)
+    }
+    val thisYearBars = (0..14).map { d ->
+      OhlcvBar(jan1_2026Utc + d * 86_400L, 105.0, 107.0, 104.0, 106.0, 1200L)
+    }
+    val ytdFiltered = RealtimeMarketStreamService.filterBarsForTimeframe(prevYearBars + thisYearBars, ChartTimeframe.YTD)
+    assertEquals(15, ytdFiltered.size)
+    assertTrue(ytdFiltered.all { it.timestampSec >= jan1_2026Utc })
+
+    // 1M / 3M / 1W window filters keep exact calendar windows
+    val dailyYearBars = (0 until 400).map { d ->
+      OhlcvBar(day1Start + d * 86_400L, 100.0, 101.0, 99.0, 100.5, 500L)
+    }
+    val m1Filtered = RealtimeMarketStreamService.filterBarsForTimeframe(dailyYearBars, ChartTimeframe.M1)
+    val m3Filtered = RealtimeMarketStreamService.filterBarsForTimeframe(dailyYearBars, ChartTimeframe.M3)
+    assertEquals(32, m1Filtered.size)
+    assertEquals(93, m3Filtered.size)
+
+    // Daily bar rollover ignores 1h exchange-timezone offset between Yahoo and TradingView timestamps
+    val sydneyYahooBar = OhlcvBar(jan1_2026Utc - 3600L, 100.0, 101.0, 99.0, 100.5, 1000L) // 23:00 UTC
+    val tvMidnightTick = RealtimeTickUpdate(
+      symbol = "BHP",
+      exchange = "ASX",
+      tvTicker = "ASX:BHP",
+      price = 101.2,
+      bar = OhlcvBar(jan1_2026Utc, 100.0, 101.5, 99.0, 101.2, 1100L)
+    )
+    val (patchedDaily, openedDaily) = RealtimeMarketStreamService.patchBarsWithRealtimeTick(
+      bars = listOf(sydneyYahooBar),
+      tick = tvMidnightTick,
+      timeframe = ChartTimeframe.M3
+    )
+    assertFalse(openedDaily)
+    assertEquals(1, patchedDaily.size)
+    assertEquals(101.2, patchedDaily.last().close, 1e-6)
+  }
 }

@@ -26,7 +26,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -84,8 +86,11 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
 
         if (rawBars.size < 5) return@withContext null
 
-        var livePrice = rawBars.last().close
-        var prevClose = if (rawBars.size >= 2) rawBars[rawBars.lastIndex - 1].close else rawBars.first().open
+        val filteredBars = filterBarsForTimeframe(rawBars, timeframe)
+        if (filteredBars.isEmpty()) return@withContext null
+
+        var livePrice = filteredBars.last().close
+        var prevClose = if (filteredBars.size >= 2) filteredBars[filteredBars.lastIndex - 1].close else filteredBars.first().open
         try {
             val tickerReq = Request.Builder().url(tickerUrl).get().build()
             client.newCall(tickerReq).execute().use { resp ->
@@ -111,7 +116,7 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
             previousClose = prevClose,
             companyName = "${pair.removeSuffix("USDT").removeSuffix("USDC")} / Tether",
             exchangeName = exchange.ifBlank { "BINANCE" }.uppercase(),
-            bars = rawBars
+            bars = filteredBars
         )
     }
 
@@ -145,6 +150,34 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
                         completed = true
                         cont.resume(payload)
                     }
+                }
+
+                fun completeFromBars(webSocket: WebSocket) {
+                    if (completed || barsMap.isEmpty()) return
+                    val sorted = barsMap.values.sortedBy { it.timestampSec }
+                    val liveP = quoteLastPrice ?: sorted.last().close
+                    val prevC = quotePrevClose
+                        ?: quoteChangePct?.let { chg ->
+                            if (abs(chg) < 95.0) liveP / (1.0 + chg / 100.0) else null
+                        }
+                        ?: sorted.first().open
+                    val aggregated = if (timeframe.aggregateGroupSize > 1 && resolution != "240") {
+                        YahooFinanceApiService.aggregateBars(sorted, timeframe.aggregateGroupSize)
+                    } else {
+                        sorted
+                    }
+                    val cleanBars = filterBarsForTimeframe(aggregated, timeframe)
+                    runCatching { webSocket.close(1000, "done") }
+                    finish(
+                        HistoricalChartPayload(
+                            symbol = displaySymbol.trim().uppercase().substringAfter(':'),
+                            regularMarketPrice = liveP,
+                            previousClose = prevC,
+                            companyName = quoteDesc ?: displaySymbol,
+                            exchangeName = (quoteEx ?: exchange.ifBlank { tvTicker.substringBefore(':') }).uppercase(),
+                            bars = cleanBars
+                        )
+                    )
                 }
 
                 val request = Request.Builder()
@@ -210,30 +243,14 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
                                     val series = obj.optJSONObject("sds_1") ?: continue
                                     val sArr = series.optJSONArray("s") ?: continue
                                     extractTvBarsInto(sArr, barsMap)
-                                    if (barsMap.size >= 5) {
-                                        val sorted = barsMap.values.sortedBy { it.timestampSec }
-                                        val liveP = quoteLastPrice ?: sorted.last().close
-                                        val prevC = quotePrevClose
-                                            ?: quoteChangePct?.let { chg ->
-                                                if (abs(chg) < 95.0) liveP / (1.0 + chg / 100.0) else null
-                                            }
-                                            ?: sorted.first().open
-                                        val cleanBars = if (timeframe.aggregateGroupSize > 1 && resolution != "240") {
-                                            YahooFinanceApiService.aggregateBars(sorted, timeframe.aggregateGroupSize)
-                                        } else {
-                                            sorted
-                                        }
-                                        webSocket.close(1000, "done")
-                                        finish(
-                                            HistoricalChartPayload(
-                                                symbol = displaySymbol.trim().uppercase().substringAfter(':'),
-                                                regularMarketPrice = liveP,
-                                                previousClose = prevC,
-                                                companyName = quoteDesc ?: displaySymbol,
-                                                exchangeName = (quoteEx ?: exchange.ifBlank { tvTicker.substringBefore(':') }).uppercase(),
-                                                bars = cleanBars
-                                            )
-                                        )
+                                    val readyThreshold = (barCount * 0.85).toInt().coerceAtLeast(10)
+                                    if (barsMap.size >= readyThreshold) {
+                                        completeFromBars(webSocket)
+                                    }
+                                }
+                                "series_completed" -> {
+                                    if (barsMap.size >= 2) {
+                                        completeFromBars(webSocket)
                                     }
                                 }
                                 "symbol_error", "series_error" -> {
@@ -246,11 +263,19 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         Log.d(TAG, "TV historical WS failure ($tvTicker): ${t.message}")
-                        finish(null)
+                        if (barsMap.size >= 5) {
+                            completeFromBars(webSocket)
+                        } else {
+                            finish(null)
+                        }
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        finish(null)
+                        if (barsMap.size >= 2) {
+                            completeFromBars(webSocket)
+                        } else {
+                            finish(null)
+                        }
                     }
                 })
 
@@ -660,22 +685,57 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
 
         fun bucketSecondsFor(tf: ChartTimeframe): Long = candleDurationSeconds(tf)
 
-        private fun requestedBarCount(tf: ChartTimeframe): Int = when (tf) {
-            ChartTimeframe.MIN1 -> 180
-            ChartTimeframe.MIN5 -> 160
-            ChartTimeframe.MIN15 -> 140
-            ChartTimeframe.MIN30 -> 140
-            ChartTimeframe.H1 -> 160
-            ChartTimeframe.H4 -> 140
-            ChartTimeframe.D1 -> 96
-            ChartTimeframe.W1 -> 160
-            ChartTimeframe.M1 -> 35
-            ChartTimeframe.M3 -> 75
-            ChartTimeframe.M6 -> 130
-            ChartTimeframe.YTD -> 180
-            ChartTimeframe.Y1 -> 252
-            ChartTimeframe.Y5 -> 260
-            ChartTimeframe.MAX -> 180
+        fun requestedBarCount(tf: ChartTimeframe): Int = when (tf) {
+            ChartTimeframe.MIN1 -> 360
+            ChartTimeframe.MIN5 -> 360
+            ChartTimeframe.MIN15 -> 480
+            ChartTimeframe.MIN30 -> 360
+            ChartTimeframe.H1 -> 480
+            ChartTimeframe.H4 -> 420
+            ChartTimeframe.D1 -> 288
+            ChartTimeframe.W1 -> 336
+            ChartTimeframe.M1 -> 32
+            ChartTimeframe.M3 -> 95
+            ChartTimeframe.M6 -> 190
+            ChartTimeframe.YTD -> 375
+            ChartTimeframe.Y1 -> 370
+            ChartTimeframe.Y5 -> 265
+            ChartTimeframe.MAX -> 360
+        }
+
+        fun filterBarsForTimeframe(bars: List<OhlcvBar>, timeframe: ChartTimeframe): List<OhlcvBar> {
+            if (bars.size <= 1) return bars
+            val lastTs = bars.last().timestampSec
+            return when (timeframe) {
+                ChartTimeframe.MIN1, ChartTimeframe.D1 ->
+                    YahooFinanceApiService.sliceLatestTradingSession(bars, timeframe)
+                ChartTimeframe.W1 ->
+                    bars.filter { it.timestampSec >= lastTs - 7L * 86_400L }.ifEmpty { bars }
+                ChartTimeframe.M1 ->
+                    bars.filter { it.timestampSec >= lastTs - 31L * 86_400L }.takeIf { it.size >= 5 } ?: bars
+                ChartTimeframe.M3 ->
+                    bars.filter { it.timestampSec >= lastTs - 92L * 86_400L }.takeIf { it.size >= 5 } ?: bars
+                ChartTimeframe.M6 ->
+                    bars.filter { it.timestampSec >= lastTs - 184L * 86_400L }.takeIf { it.size >= 5 } ?: bars
+                ChartTimeframe.YTD -> {
+                    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                        timeInMillis = lastTs * 1000L
+                        val year = get(Calendar.YEAR)
+                        clear()
+                        set(Calendar.YEAR, year)
+                        set(Calendar.MONTH, Calendar.JANUARY)
+                        set(Calendar.DAY_OF_MONTH, 1)
+                    }
+                    val jan1Sec = cal.timeInMillis / 1000L
+                    val ytd = bars.filter { it.timestampSec >= jan1Sec }
+                    if (ytd.size >= 2) ytd else bars.takeLast(22)
+                }
+                ChartTimeframe.Y1 ->
+                    bars.filter { it.timestampSec >= lastTs - 366L * 86_400L }.takeIf { it.size >= 5 } ?: bars
+                ChartTimeframe.Y5 ->
+                    bars.filter { it.timestampSec >= lastTs - 5L * 366L * 86_400L }.takeIf { it.size >= 5 } ?: bars
+                else -> bars
+            }
         }
 
         fun patchBarsWithRealtimeTick(
@@ -697,7 +757,18 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
 
             if (tickBar != null) {
                 val tickBarBucket = (tickBar.timestampSec / bucketSec) * bucketSec
-                if (tickBarBucket > lastBucket || tickBar.timestampSec > last.timestampSec + (bucketSec / 2L)) {
+                val minGapForNewBar = when {
+                    timeframe.isIntraday -> bucketSec / 2L
+                    timeframe == ChartTimeframe.MAX -> 20L * 86_400L
+                    timeframe == ChartTimeframe.Y5 -> 4L * 86_400L
+                    else -> 43_200L
+                }
+                val isNewCandle = if (timeframe.isIntraday) {
+                    tickBarBucket > lastBucket || tickBar.timestampSec > last.timestampSec + minGapForNewBar
+                } else {
+                    tickBarBucket > lastBucket && tickBar.timestampSec > last.timestampSec + minGapForNewBar
+                }
+                if (isNewCandle) {
                     // New live candle opened
                     val normalized = OhlcvBar(
                         timestampSec = tickBar.timestampSec,

@@ -461,7 +461,7 @@ enum class ChartTimeframe(
         yahooInterval = "30m",
         isIntraday = true,
         category = TimeframeCategory.INTRADAY,
-        useCase = "Multi-session intraday structure (1m)",
+        useCase = "Multi-session intraday structure (1mo)",
         refreshIntervalMs = 10_000L
     ),
     H1(
@@ -470,7 +470,7 @@ enum class ChartTimeframe(
         yahooInterval = "60m",
         isIntraday = true,
         category = TimeframeCategory.INTRADAY,
-        useCase = "Intraday-to-swing transitions (1m)",
+        useCase = "Intraday-to-swing transitions (1mo)",
         refreshIntervalMs = 12_000L
     ),
     H4(
@@ -479,7 +479,7 @@ enum class ChartTimeframe(
         yahooInterval = "60m",
         isIntraday = true,
         category = TimeframeCategory.SWING,
-        useCase = "Clean multi-day swing structure (3m)",
+        useCase = "Clean multi-day swing structure (3mo)",
         aggregateGroupSize = 4,
         refreshIntervalMs = 15_000L
     ),

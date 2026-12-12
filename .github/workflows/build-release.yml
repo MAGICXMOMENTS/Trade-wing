@@ -1,0 +1,160 @@
+name: Build Signed Release APK & AAB
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      build_aab:
+        description: 'Also build Play Store App Bundle (.aab)'
+        required: false
+        type: boolean
+        default: true
+      create_github_release:
+        description: 'Publish GitHub Release (requires tag push or release_tag)'
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Optional tag name for manual GitHub Release (e.g. v1.0.0)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Accept Android SDK licenses and ensure SDK 36.1
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -w "$SDK_DIR" ] && command -v sudo >/dev/null 2>&1; then
+            sudo chown -R "$(id -u):$(id -g)" "$SDK_DIR"
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+            if [ ! -d "$SDK_DIR/platforms/android-36.1" ] || [ ! -d "$SDK_DIR/build-tools/36.0.0" ]; then
+              yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-36.1" "build-tools;36.0.0"
+            fi
+            set -o pipefail
+          else
+            echo "sdkmanager not found under $SDK_DIR" >&2
+            exit 1
+          fi
+
+      - name: Verify Firebase configuration
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ ! -f app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            if printf '%s' "$GOOGLE_SERVICES_JSON" | grep -q '^{'; then
+              printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            else
+              printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '\r\n' | base64 -d > app/google-services.json
+            fi
+          fi
+          if [ ! -f app/google-services.json ]; then
+            echo "::error::app/google-services.json is missing. Commit app/google-services.json or set the GOOGLE_SERVICES_JSON GitHub Actions secret." >&2
+            exit 1
+          fi
+
+      - name: Prepare Release Keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ] || [ -z "$RELEASE_STORE_PASSWORD" ] || [ -z "$RELEASE_KEY_PASSWORD" ]; then
+            echo "::error::Missing release signing secrets. Add RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, and RELEASE_KEY_PASSWORD in GitHub Settings -> Secrets and variables -> Actions (using key alias 'upload'). See RELEASE_SIGNING.md for setup steps." >&2
+            exit 1
+          fi
+
+          KEYSTORE_FILE="${{ runner.temp }}/my-upload-key.jks"
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_FILE"
+
+          if ! keytool -list -v -keystore "$KEYSTORE_FILE" -alias upload -storepass "$RELEASE_STORE_PASSWORD" -keypass "$RELEASE_KEY_PASSWORD" >/tmp/keystore_info.txt 2>&1; then
+            cat /tmp/keystore_info.txt >&2
+            echo "::error::Failed to verify key alias 'upload' in RELEASE_KEYSTORE_BASE64. Ensure your keystore uses '-alias upload' and passwords match." >&2
+            exit 1
+          fi
+
+          FINGERPRINTS=$(grep -E "SHA1:|SHA256:" /tmp/keystore_info.txt || true)
+          echo "$FINGERPRINTS"
+          {
+            echo "### Release Signing Certificate Fingerprints"
+            echo '```'
+            echo "$FINGERPRINTS"
+            echo '```'
+            echo "Register the **SHA-1** (and SHA-256) in Firebase Console -> Project Settings -> Android App for Google Sign-In on signed release APKs (or use Play App Signing's SHA-1 if distributing via Google Play)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Run Core Unit Tests
+        run: gradle :app:testDebugUnitTest --tests "com.example.QuantEngineUnitTest" --tests "com.example.ExampleUnitTest" --no-daemon
+
+      - name: Build Signed Release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify Signed Release APK
+        run: |
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1)
+          fi
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk
+
+      - name: Build Signed Release App Bundle (.aab)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.build_aab != false
+        env:
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: gradle :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Upload Signed Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TradeWing-Release-APK
+          path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload Signed Release AAB
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.build_aab != false
+        uses: actions/upload-artifact@v4
+        with:
+          name: TradeWing-Release-AAB
+          path: app/build/outputs/bundle/release/app-release.aab
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (inputs.create_github_release == true && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          generate_release_notes: true
+          files: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/bundle/release/app-release.aab

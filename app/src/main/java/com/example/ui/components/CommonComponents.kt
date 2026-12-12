@@ -549,9 +549,9 @@ fun PositionEditorDialog(
                     val cleanSym = symbol.trim().uppercase()
                     val sh = sharesText.toDoubleOrNull()
                     val ep = entryText.toDoubleOrNull()
-                    val sl = slText.toDoubleOrNull() ?: 0.0
-                    val tp = tpText.toDoubleOrNull() ?: 0.0
-                    val rp = riskPctText.toDoubleOrNull() ?: 2.0
+                    val sl = if (slText.isBlank()) 0.0 else slText.toDoubleOrNull()
+                    val tp = if (tpText.isBlank()) 0.0 else tpText.toDoubleOrNull()
+                    val rp = if (riskPctText.isBlank()) 2.0 else riskPctText.toDoubleOrNull()
 
                     val inferredExchange = exchange.trim().ifBlank {
                         val ac = detectAssetClass(cleanSym)
@@ -571,11 +571,11 @@ fun PositionEditorDialog(
                             validationError = "Shares must be between 0 and 100,000,000."
                         ep == null || !ep.isFinite() || ep <= 0.0 || ep > 10_000_000.0 ->
                             validationError = "Average entry price must be between 0 and 10,000,000."
-                        !sl.isFinite() || sl < 0.0 || sl > 10_000_000.0 ->
-                            validationError = "Stop-loss must be between 0 and 10,000,000."
-                        !tp.isFinite() || tp < 0.0 || tp > 10_000_000.0 ->
-                            validationError = "Take-profit must be between 0 and 10,000,000."
-                        !rp.isFinite() || rp < 0.1 || rp > 100.0 ->
+                        sl == null || !sl.isFinite() || sl < 0.0 || sl > 10_000_000.0 ->
+                            validationError = "Stop-loss must be a valid number between 0 and 10,000,000."
+                        tp == null || !tp.isFinite() || tp < 0.0 || tp > 10_000_000.0 ->
+                            validationError = "Take-profit must be a valid number between 0 and 10,000,000."
+                        rp == null || !rp.isFinite() || rp < 0.1 || rp > 100.0 ->
                             validationError = "Max risk % must be between 0.1 and 100."
                         else -> onSave(
                             cleanSym,
@@ -670,6 +670,7 @@ fun AddRiskAlertDialog(
                                 text = { Text(type.label) },
                                 onClick = {
                                     selectedType = type
+                                    errorText = null
                                     thresholdText = when (type) {
                                         AlertType.RSI_OVERBOUGHT -> "70.0"
                                         AlertType.RSI_OVERSOLD -> "30.0"
@@ -686,14 +687,39 @@ fun AddRiskAlertDialog(
                         }
                     }
                 }
-                OutlinedTextField(
-                    value = thresholdText,
-                    onValueChange = { thresholdText = it },
-                    label = { Text("Threshold (${selectedType.unitHint})") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("alert_threshold_input")
-                )
+                val activeCurrHint = currencyFor(activeExchange, symbol)
+                if (selectedType == AlertType.SIGNAL_FLIP) {
+                    Surface(
+                        color = AiCyanDim.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Triggers automatically when the technical consensus rating shifts bearish (<= -0.25).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AiCyan,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                } else {
+                    val thresholdLabel = when (selectedType) {
+                        AlertType.STOP_LOSS, AlertType.TAKE_PROFIT -> "Price Threshold ($activeCurrHint)"
+                        AlertType.RSI_OVERBOUGHT, AlertType.RSI_OVERSOLD -> "RSI Level (1 - 99)"
+                        AlertType.DRAWDOWN_LIMIT -> "Drawdown % (0.5 - 99)"
+                        AlertType.SIGNAL_FLIP -> "Threshold"
+                    }
+                    OutlinedTextField(
+                        value = thresholdText,
+                        onValueChange = {
+                            thresholdText = it
+                            errorText = null
+                        },
+                        label = { Text(thresholdLabel) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("alert_threshold_input")
+                    )
+                }
                 OutlinedTextField(
                     value = notes,
                     onValueChange = { notes = it.take(200) },
@@ -711,13 +737,22 @@ fun AddRiskAlertDialog(
             Button(
                 onClick = {
                     val cleanSym = symbol.trim().uppercase()
-                    val threshold = thresholdText.toDoubleOrNull()
+                    val threshold = if (selectedType == AlertType.SIGNAL_FLIP) 0.0 else thresholdText.toDoubleOrNull()
                     when {
                         cleanSym.isEmpty() || cleanSym.length > 20 ->
                             errorText = "Enter a valid ticker symbol."
-                        threshold == null || !threshold.isFinite() || threshold < 0.0 || threshold > 10_000_000.0 ->
-                            errorText = "Enter a threshold between 0 and 10,000,000."
-                        else -> onSave(cleanSym, selectedType, threshold, notes)
+                        selectedType == AlertType.SIGNAL_FLIP ->
+                            onSave(cleanSym, selectedType, 0.0, notes)
+                        (selectedType == AlertType.STOP_LOSS || selectedType == AlertType.TAKE_PROFIT) &&
+                            (threshold == null || !threshold.isFinite() || threshold <= 0.0 || threshold > 10_000_000.0) ->
+                            errorText = "Enter a price threshold above 0 and up to 10,000,000."
+                        (selectedType == AlertType.RSI_OVERBOUGHT || selectedType == AlertType.RSI_OVERSOLD) &&
+                            (threshold == null || !threshold.isFinite() || threshold < 1.0 || threshold > 99.0) ->
+                            errorText = "Enter an RSI threshold between 1 and 99."
+                        selectedType == AlertType.DRAWDOWN_LIMIT &&
+                            (threshold == null || !threshold.isFinite() || threshold < 0.5 || threshold > 99.0) ->
+                            errorText = "Enter a drawdown % between 0.5 and 99."
+                        else -> onSave(cleanSym, selectedType, threshold ?: 0.0, notes)
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = RiskAmber, contentColor = ObsidianBg),

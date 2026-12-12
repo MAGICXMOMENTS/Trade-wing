@@ -313,7 +313,10 @@ object ChartPatternAndTrendEngine {
         if (resLine != null && supLine != null) {
             val resSlopeNorm = resLine.slopePerBar / atr
             val supSlopeNorm = supLine.slopePerBar / atr
-            val startGap = abs((resLine.start.price) - (supLine.start.price))
+            val commonStartBar = maxOf(resLine.start.barIndex, supLine.start.barIndex)
+            val resStartProj = resLine.start.price + resLine.slopePerBar * (commonStartBar - resLine.start.barIndex)
+            val supStartProj = supLine.start.price + supLine.slopePerBar * (commonStartBar - supLine.start.barIndex)
+            val startGap = abs(resStartProj - supStartProj)
             val endGap = abs(resLine.projectedCurrentPrice - supLine.projectedCurrentPrice)
             val isConverging = endGap < startGap * 0.86
 

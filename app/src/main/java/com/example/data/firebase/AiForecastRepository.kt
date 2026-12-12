@@ -177,15 +177,28 @@ class AiForecastRepository {
         if (e is RequestTimeoutException || e is QuotaExceededException) {
             return true
         }
+        val message = e.message.orEmpty().lowercase(Locale.US)
+        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            return false
+        }
         if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase(Locale.US)
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
             return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
                 TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         }
-        return false
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+    }
+
+    private fun wrapFinalAiError(e: Exception): Exception {
+        val raw = e.localizedMessage ?: e.message.orEmpty()
+        return if (raw.contains("internal error", ignoreCase = true)) {
+            IllegalStateException(
+                "AI service returned a temporary internal error across primary and fallback models. Please retry in a moment.",
+                e
+            )
+        } else {
+            e
+        }
     }
 
     private suspend fun <T> runWithFallback(
@@ -204,9 +217,15 @@ class AiForecastRepository {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            Log.w(TAG, "Primary model hit transient error (${e.message}); falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return try {
+            withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw wrapFinalAiError(e)
+        }
     }
 
     suspend fun generatePredictiveForecast(
@@ -594,8 +613,14 @@ class AiForecastRepository {
                 shouldFallback = true
             }
             if (shouldFallback) {
-                withTimeout(FALLBACK_TIMEOUT_MS) {
-                    streamFrom(streamingFallbackModel)
+                try {
+                    withTimeout(FALLBACK_TIMEOUT_MS) {
+                        streamFrom(streamingFallbackModel)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw wrapFinalAiError(e)
                 }
             }
         }
@@ -710,9 +735,12 @@ class AiForecastRepository {
         private const val MODEL_FLASH_LITE = "gemini-3.5-flash-lite"
         private const val PRIMARY_TIMEOUT_MS = 25_000L
         private const val FALLBACK_TIMEOUT_MS = 35_000L
-        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
         private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+            "internal error",
+            "internal_error",
+            "server error",
             "unavailable",
             "overloaded",
             "high demand",

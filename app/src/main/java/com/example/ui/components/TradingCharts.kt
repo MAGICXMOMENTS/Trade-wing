@@ -49,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -183,6 +184,13 @@ fun PriceCandlestickChart(
     val maxZoomBars = displayBars.size.coerceAtLeast(1)
 
     var zoomBarsFloat by remember(chartKey) { mutableFloatStateOf(displayBars.size.toFloat()) }
+    var prevBarCount by remember(chartKey) { mutableIntStateOf(displayBars.size) }
+    LaunchedEffect(chartKey, displayBars.size) {
+        if (displayBars.size > prevBarCount && abs(zoomBarsFloat - prevBarCount.toFloat()) <= 1.5f) {
+            zoomBarsFloat = displayBars.size.toFloat()
+        }
+        prevBarCount = displayBars.size
+    }
     var scrollFromRightFloat by remember(chartKey) { mutableFloatStateOf(0f) }
     var crosshairScrubMode by remember(chartKey) { mutableStateOf(false) }
 
@@ -288,10 +296,12 @@ fun PriceCandlestickChart(
             if (deltas.isEmpty()) 86_400L else deltas[deltas.size / 2]
         }
     }
-    val isIntradayBars = timeframe?.isIntraday ?: (medianSpacingSec < 43_200L)
-    val spansMultipleDays = remember(visibleBars) {
-        visibleBars.size >= 2 && (visibleBars.last().timestampSec - visibleBars.first().timestampSec) > 86_400L
+    val spanSec = remember(visibleBars) {
+        if (visibleBars.size >= 2) (visibleBars.last().timestampSec - visibleBars.first().timestampSec).coerceAtLeast(0L)
+        else 0L
     }
+    val isIntradayBars = timeframe?.isIntraday ?: (medianSpacingSec < 43_200L)
+    val spansMultipleDays = spanSec > 90_000L
 
     val headerDateFormatter = remember(isIntradayBars, timeframe) {
         val pattern = when {
@@ -301,10 +311,15 @@ fun PriceCandlestickChart(
         }
         SimpleDateFormat(pattern, Locale.US)
     }
-    val axisDateFormatter = remember(isIntradayBars, spansMultipleDays, timeframe) {
+    val axisDateFormatter = remember(isIntradayBars, spansMultipleDays, timeframe, spanSec) {
         val pattern = when {
-            timeframe == ChartTimeframe.MAX -> "yyyy"
+            timeframe == ChartTimeframe.MAX -> when {
+                spanSec <= 120L * 86_400L -> "MMM d"
+                spanSec <= 420L * 86_400L -> "MMM ''yy"
+                else -> "yyyy"
+            }
             timeframe == ChartTimeframe.Y5 -> "MMM ''yy"
+            timeframe == ChartTimeframe.YTD -> if (spanSec > 320L * 86_400L) "MMM ''yy" else "MMM d"
             isIntradayBars && !spansMultipleDays -> "HH:mm"
             isIntradayBars -> "MM/dd HH:mm"
             timeframe == ChartTimeframe.Y1 -> "MMM ''yy"
@@ -1029,15 +1044,25 @@ fun PriceCandlestickChart(
                 val lastBarForAxis = visibleBars.last()
                 val lastAxisY = yFor(lastBarForAxis.close).coerceIn(topPad, chartBottom)
                 val axisPillH = priceTagPx + 10f
-                val showAxisCountdown = candleCountdown != null && !candleCountdown.isMarketClosed
-                val countdownPillH = if (showAxisCountdown) countdownTagPx + 7f else 0f
-                val axisStackH = axisPillH + if (showAxisCountdown) countdownPillH + 1f else 0f
+                val activeAxisCountdown = candleCountdown?.takeIf { !it.isMarketClosed }
+                val countdownPillH = if (activeAxisCountdown != null) countdownTagPx + 7f else 0f
+                val axisStackH = axisPillH + if (activeAxisCountdown != null) countdownPillH + 1f else 0f
                 val lastAxisPillTop = (lastAxisY - axisPillH / 2f).coerceIn(topPad, (chartBottom - axisStackH).coerceAtLeast(topPad))
                 val occupiedAxisPills = mutableListOf(
-                    (lastAxisPillTop - 2f)..(lastAxisPillTop + axisStackH + 2f)
+                    (lastAxisPillTop - 4f)..(lastAxisPillTop + axisStackH + 4f)
                 )
                 val inlinePillH = zoneLabelPx + 8f
                 val occupiedInlineRects = mutableListOf<FloatArray>()
+                data class DeferredInlinePill(
+                    val priority: Int,
+                    val text: String,
+                    val anchorY: Float,
+                    val accentColor: Color,
+                    val preferredX: Float,
+                    val avoidLeftOverlap: Boolean,
+                    val placeAbove: Boolean
+                )
+                val deferredInlinePills = mutableListOf<DeferredInlinePill>()
 
                 fun collidesWithInline(left: Float, top: Float, right: Float, bottom: Float): Boolean {
                     return occupiedInlineRects.any { r ->
@@ -1110,7 +1135,7 @@ fun PriceCandlestickChart(
                     if (price !in minPrice..maxPrice) return
                     val y = yFor(price).coerceIn(topPad, chartBottom)
                     val pTop = (y - inlinePillH / 2f).coerceIn(topPad, (chartBottom - inlinePillH).coerceAtLeast(topPad))
-                    val rangePill = (pTop - 1.5f)..(pTop + inlinePillH + 1.5f)
+                    val rangePill = (pTop - 4f)..(pTop + inlinePillH + 4f)
                     if (occupiedAxisPills.any { rangePill.start <= it.endInclusive && rangePill.endInclusive >= it.start }) {
                         return
                     }
@@ -1249,13 +1274,19 @@ fun PriceCandlestickChart(
                             strokeWidth = 1.6f,
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 4f), 0f)
                         )
-                        drawLevelInlinePill(
-                            text = "POC ${formatAxisPrice(vp.pocPrice, currencySymbol, exchangeHint, symHint)}",
-                            anchorY = pocY,
-                            accentColor = RiskAmber,
-                            preferredX = 6f,
-                            placeAbove = true
-                        )
+                        if (!(chartH < 175f && showLevelStrip && showTradeLevels)) {
+                            deferredInlinePills.add(
+                                DeferredInlinePill(
+                                    priority = 4,
+                                    text = "POC ${formatAxisPrice(vp.pocPrice, currencySymbol, exchangeHint, symHint)}",
+                                    anchorY = pocY,
+                                    accentColor = RiskAmber,
+                                    preferredX = 6f,
+                                    avoidLeftOverlap = true,
+                                    placeAbove = true
+                                )
+                            )
+                        }
                     }
                 }
 
@@ -1281,12 +1312,19 @@ fun PriceCandlestickChart(
                             size = Size((plotW - zoneX).coerceAtLeast(6f), boxH),
                             style = Stroke(width = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f), 0f))
                         )
-                        drawContext.canvas.nativeCanvas.drawText(
-                            zone.type.tag,
-                            zoneX + 4f,
-                            (boxTop + zoneLabelPx + 2f).coerceAtMost(chartBottom - 2f),
-                            zoneTextPaint
-                        )
+                        val tagX = zoneX + 4f
+                        val tagBaseline = (boxTop + zoneLabelPx + 2f).coerceAtMost(chartBottom - 2f)
+                        val tagW = zoneTextPaint.measureText(zone.type.tag)
+                        val tagTop = (tagBaseline - zoneLabelPx).coerceAtLeast(topPad)
+                        if (!collidesWithInline(tagX, tagTop, tagX + tagW, tagBaseline)) {
+                            occupiedInlineRects.add(floatArrayOf(tagX, tagTop, tagX + tagW, tagBaseline))
+                            drawContext.canvas.nativeCanvas.drawText(
+                                zone.type.tag,
+                                tagX,
+                                tagBaseline,
+                                zoneTextPaint
+                            )
+                        }
                     }
                 }
 
@@ -1381,12 +1419,19 @@ fun PriceCandlestickChart(
                                     strokeWidth = if (isGolden) 1.7f else 1.2f,
                                     pathEffect = fibDash
                                 )
-                                drawContext.canvas.nativeCanvas.drawText(
-                                    "$ratioLabel ${formatAxisPrice(lvl, currencySymbol, exchangeHint, symHint)}",
-                                    4f,
-                                    (fy - 3f).coerceAtLeast(topPad + zoneLabelPx),
-                                    zoneTextPaint
-                                )
+                                val fibText = "$ratioLabel ${formatAxisPrice(lvl, currencySymbol, exchangeHint, symHint)}"
+                                val fibBaseY = (fy - 3f).coerceAtLeast(topPad + zoneLabelPx)
+                                val fibW = zoneTextPaint.measureText(fibText)
+                                val fibTop = (fibBaseY - zoneLabelPx).coerceAtLeast(topPad)
+                                if (!collidesWithInline(4f, fibTop, 4f + fibW, fibBaseY)) {
+                                    occupiedInlineRects.add(floatArrayOf(4f, fibTop, 4f + fibW, fibBaseY))
+                                    drawContext.canvas.nativeCanvas.drawText(
+                                        fibText,
+                                        4f,
+                                        fibBaseY,
+                                        zoneTextPaint
+                                    )
+                                }
                             }
                         }
                         // Draw auto-anchored swing impulse vector if endpoints are visible
@@ -1421,12 +1466,18 @@ fun PriceCandlestickChart(
                                     strokeWidth = 1.4f,
                                     pathEffect = fibDash
                                 )
-                                drawContext.canvas.nativeCanvas.drawText(
-                                    ratioLabel,
-                                    4f,
-                                    (fy - 3f).coerceAtLeast(topPad + zoneLabelPx),
-                                    zoneTextPaint
-                                )
+                                val fibBaseY = (fy - 3f).coerceAtLeast(topPad + zoneLabelPx)
+                                val fibW = zoneTextPaint.measureText(ratioLabel)
+                                val fibTop = (fibBaseY - zoneLabelPx).coerceAtLeast(topPad)
+                                if (!collidesWithInline(4f, fibTop, 4f + fibW, fibBaseY)) {
+                                    occupiedInlineRects.add(floatArrayOf(4f, fibTop, 4f + fibW, fibBaseY))
+                                    drawContext.canvas.nativeCanvas.drawText(
+                                        ratioLabel,
+                                        4f,
+                                        fibBaseY,
+                                        zoneTextPaint
+                                    )
+                                }
                             }
                         }
                     }
@@ -1446,13 +1497,19 @@ fun PriceCandlestickChart(
                             strokeWidth = 1.5f,
                             pathEffect = srDash
                         )
-                        drawLevelInlinePill(
-                            text = "SUP ${formatAxisPrice(s1Price, currencySymbol, exchangeHint, symHint)}",
-                            anchorY = s1Y,
-                            accentColor = BullEmerald,
-                            preferredX = 6f,
-                            placeAbove = false
-                        )
+                        if (!(chartH < 175f && showLevelStrip && showTradeLevels)) {
+                            deferredInlinePills.add(
+                                DeferredInlinePill(
+                                    priority = 3,
+                                    text = "SUP ${formatAxisPrice(s1Price, currencySymbol, exchangeHint, symHint)}",
+                                    anchorY = s1Y,
+                                    accentColor = BullEmerald,
+                                    preferredX = 6f,
+                                    avoidLeftOverlap = true,
+                                    placeAbove = false
+                                )
+                            )
+                        }
                         drawLevelAxisPill(s1Price, BullEmerald)
                     }
                     val r1Price = technicals.pivotLevels.r1
@@ -1465,13 +1522,19 @@ fun PriceCandlestickChart(
                             strokeWidth = 1.5f,
                             pathEffect = srDash
                         )
-                        drawLevelInlinePill(
-                            text = "RES ${formatAxisPrice(r1Price, currencySymbol, exchangeHint, symHint)}",
-                            anchorY = r1Y,
-                            accentColor = BearCoral,
-                            preferredX = 6f,
-                            placeAbove = true
-                        )
+                        if (!(chartH < 175f && showLevelStrip && showTradeLevels)) {
+                            deferredInlinePills.add(
+                                DeferredInlinePill(
+                                    priority = 3,
+                                    text = "RES ${formatAxisPrice(r1Price, currencySymbol, exchangeHint, symHint)}",
+                                    anchorY = r1Y,
+                                    accentColor = BearCoral,
+                                    preferredX = 6f,
+                                    avoidLeftOverlap = true,
+                                    placeAbove = true
+                                )
+                            )
+                        }
                         drawLevelAxisPill(r1Price, BearCoral)
                     }
 
@@ -1521,13 +1584,16 @@ fun PriceCandlestickChart(
                             levelPillTextPaint.color = lineColor.toArgb()
                             val tagW = levelPillTextPaint.measureText(tag)
                             val labelX = (x2 - tagW - 14f).coerceIn(4f, (plotW - tagW - 14f).coerceAtLeast(4f))
-                            drawLevelInlinePill(
-                                text = tag,
-                                anchorY = y2,
-                                accentColor = lineColor,
-                                preferredX = labelX,
-                                avoidLeftOverlap = true,
-                                placeAbove = !line.isSupport
+                            deferredInlinePills.add(
+                                DeferredInlinePill(
+                                    priority = 2,
+                                    text = tag,
+                                    anchorY = y2,
+                                    accentColor = lineColor,
+                                    preferredX = labelX,
+                                    avoidLeftOverlap = true,
+                                    placeAbove = !line.isSupport
+                                )
                             )
                             drawLevelAxisPill(endPrice, lineColor)
                         }
@@ -1567,13 +1633,16 @@ fun PriceCandlestickChart(
                             false -> BearCoral
                             null -> AiCyan
                         }
-                        drawLevelInlinePill(
-                            text = "${topPattern.name} • ${topPattern.historicalWinRatePct}% Odds",
-                            anchorY = topPad + inlinePillH + 4f,
-                            accentColor = patColor,
-                            preferredX = 6f,
-                            avoidLeftOverlap = true,
-                            placeAbove = true
+                        deferredInlinePills.add(
+                            DeferredInlinePill(
+                                priority = 1,
+                                text = "${topPattern.name} • ${topPattern.historicalWinRatePct}% Odds",
+                                anchorY = topPad + inlinePillH + 4f,
+                                accentColor = patColor,
+                                preferredX = 6f,
+                                avoidLeftOverlap = true,
+                                placeAbove = true
+                            )
                         )
                     }
                 }
@@ -1599,12 +1668,16 @@ fun PriceCandlestickChart(
                             strokeWidth = 1.4f,
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
                         )
-                        drawLevelInlinePill(
-                            text = "ENTRY ${formatAxisPrice(entryLow, currencySymbol, exchangeHint, symHint)}–${formatAxisPrice(entryHigh, currencySymbol, exchangeHint, symHint)}",
-                            anchorY = top,
-                            accentColor = AiCyan,
-                            preferredX = 6f,
-                            placeAbove = true
+                        deferredInlinePills.add(
+                            DeferredInlinePill(
+                                priority = 0,
+                                text = "ENTRY ${formatAxisPrice(entryLow, currencySymbol, exchangeHint, symHint)}–${formatAxisPrice(entryHigh, currencySymbol, exchangeHint, symHint)}",
+                                anchorY = top,
+                                accentColor = AiCyan,
+                                preferredX = 6f,
+                                avoidLeftOverlap = true,
+                                placeAbove = true
+                            )
                         )
                     }
 
@@ -1623,12 +1696,16 @@ fun PriceCandlestickChart(
                             strokeWidth = 2.2f,
                             pathEffect = levelDash
                         )
-                        drawLevelInlinePill(
-                            text = "SL ${formatAxisPrice(technicals.stopLossLevel, currencySymbol, exchangeHint, symHint)}",
-                            anchorY = slY,
-                            accentColor = BearCoral,
-                            preferredX = 6f,
-                            placeAbove = false
+                        deferredInlinePills.add(
+                            DeferredInlinePill(
+                                priority = 0,
+                                text = "SL ${formatAxisPrice(technicals.stopLossLevel, currencySymbol, exchangeHint, symHint)}",
+                                anchorY = slY,
+                                accentColor = BearCoral,
+                                preferredX = 6f,
+                                avoidLeftOverlap = true,
+                                placeAbove = false
+                            )
                         )
                         drawLevelAxisPill(technicals.stopLossLevel, BearCoral)
                     }
@@ -1642,16 +1719,35 @@ fun PriceCandlestickChart(
                             strokeWidth = 2.2f,
                             pathEffect = levelDash
                         )
-                        drawLevelInlinePill(
-                            text = "TP1 ${formatAxisPrice(technicals.takeProfit1, currencySymbol, exchangeHint, symHint)}",
-                            anchorY = tpY,
-                            accentColor = BullEmerald,
-                            preferredX = 6f,
-                            placeAbove = true
+                        deferredInlinePills.add(
+                            DeferredInlinePill(
+                                priority = 0,
+                                text = "TP1 ${formatAxisPrice(technicals.takeProfit1, currencySymbol, exchangeHint, symHint)}",
+                                anchorY = tpY,
+                                accentColor = BullEmerald,
+                                preferredX = 6f,
+                                avoidLeftOverlap = true,
+                                placeAbove = true
+                            )
                         )
                         drawLevelAxisPill(technicals.takeProfit1, BullEmerald)
                     }
                 }
+
+                val maxInlinePills = if (chartH < 175f) 4 else 8
+                deferredInlinePills
+                    .sortedBy { it.priority }
+                    .take(maxInlinePills)
+                    .forEach { pill ->
+                        drawLevelInlinePill(
+                            text = pill.text,
+                            anchorY = pill.anchorY,
+                            accentColor = pill.accentColor,
+                            preferredX = pill.preferredX,
+                            avoidLeftOverlap = pill.avoidLeftOverlap,
+                            placeAbove = pill.placeAbove
+                        )
+                    }
 
                 val candleW = (stepX * 0.64f).coerceIn(1.3f, 18f)
                 val wickW = (stepX * 0.18f).coerceIn(1f, 2.4f)
@@ -2054,9 +2150,9 @@ fun PriceCandlestickChart(
                     livePricePaint
                 )
 
-                if (showAxisCountdown && candleCountdown != null) {
+                if (activeAxisCountdown != null) {
                     val cdTop = pillTop + pillH + 1f
-                    val cdText = candleCountdown.formattedTimer
+                    val cdText = activeAxisCountdown.formattedTimer
                     val cdAccent = lastColor
                     drawRoundRect(
                         color = ObsidianBg.copy(alpha = 0.94f),
@@ -2325,8 +2421,8 @@ fun PriceCandlestickChart(
 
                 // Draw non-overlapping Right Y-Axis grid scale labels last after all level pills are placed
                 pendingGridAxisLabels.forEach { (labelY, labelText) ->
-                    val labelTop = labelY - axisLabelPx
-                    val labelBot = labelY + 2f
+                    val labelTop = labelY - axisLabelPx * 1.15f
+                    val labelBot = labelY + axisLabelPx * 0.45f
                     val collidesAxis = occupiedAxisPills.any { labelTop <= it.endInclusive && labelBot >= it.start }
                     if (!collidesAxis) {
                         drawContext.canvas.nativeCanvas.drawText(

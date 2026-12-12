@@ -1,7 +1,16 @@
 package com.example
 
+import com.example.data.model.AlertSeverity
+import com.example.data.model.AlertType
+import com.example.data.model.AutoTrendline
 import com.example.data.model.OhlcvBar
+import com.example.data.model.RiskAlertRule
+import com.example.data.model.RiskProfile
+import com.example.data.model.TradingViewQuote
+import com.example.data.model.TrendlinePoint
+import com.example.quant.ChartPatternAndTrendEngine
 import com.example.quant.PredictionEngine
+import com.example.quant.RiskAlertEvaluator
 import com.example.quant.RlTradingAgent
 import com.example.quant.TechnicalIndicatorEngine
 import org.junit.Assert.assertEquals
@@ -1055,5 +1064,111 @@ class QuantEngineUnitTest {
         )
         assertFalse(openedClosed)
         assertEquals(1, patchedClosed.size)
+    }
+
+    @Test
+    fun riskAlertEvaluator_drawdownRuleEvaluatesWithoutOpenPosition() {
+        val rule = RiskAlertRule(
+            id = "r_dd_watch",
+            symbol = "NVDA",
+            alertType = AlertType.DRAWDOWN_LIMIT.name,
+            thresholdValue = 5.0,
+            active = true
+        )
+        val profile = RiskProfile(maxPortfolioDrawdownPct = 15.0)
+
+        // Watchlist drop >= 5% triggers WARNING alert even without an active PortfolioPosition
+        val dropQuote = TradingViewQuote(
+            symbol = "NVDA",
+            exchange = "NASDAQ",
+            companyName = "NVIDIA Corp",
+            sector = "Semiconductors",
+            price = 120.0,
+            changePct = -6.4,
+            volume = 50_000_000L,
+            avgVolume10d = 40_000_000L,
+            marketCap = 2_900_000_000_000.0,
+            tvRecommendAll = -0.35,
+            tvRecommendMa = -0.4,
+            tvRecommendOsc = -0.3,
+            tvRsi = 38.0,
+            tvMacd = -1.2,
+            tvMacdSignal = -0.5,
+            tvEma20 = 126.0,
+            tvSma50 = 128.0,
+            tvSma200 = 115.0,
+            tvAdx = 24.0,
+            tvAtr = 3.2,
+            high52w = 152.0,
+            low52w = 75.0,
+            sentimentScore = 40,
+            sentimentLabel = "Bearish"
+        )
+        val triggered = RiskAlertEvaluator.evaluate(
+            positions = emptyList(),
+            rules = listOf(rule),
+            quotes = mapOf("NVDA_NASDAQ" to dropQuote),
+            profile = profile
+        )
+        assertEquals(1, triggered.size)
+        assertEquals(AlertSeverity.WARNING, triggered.first().severity)
+        assertTrue(triggered.first().title.contains("Drop >= 5.0%"))
+
+        // Smaller intraday decline (< threshold) does not trigger
+        val mildQuote = dropQuote.copy(changePct = -2.1)
+        val silent = RiskAlertEvaluator.evaluate(
+            positions = emptyList(),
+            rules = listOf(rule),
+            quotes = mapOf("NVDA_NASDAQ" to mildQuote),
+            profile = profile
+        )
+        assertTrue(silent.isEmpty())
+    }
+
+    @Test
+    fun patternEngine_staggeredStartTrendlinesDetectConvergingWedgeAtCommonStart() {
+        val bars = (0 until 30).map { i ->
+            val mid = 100.0 + i * 0.25
+            OhlcvBar(
+                timestampSec = 1_700_000_000L + i * 86_400L,
+                open = mid - 0.3,
+                high = mid + (2.5 - i * 0.04).coerceAtLeast(0.5),
+                low = mid - (2.5 - i * 0.04).coerceAtLeast(0.5),
+                close = mid,
+                volume = 1_000_000L
+            )
+        }
+        val atrSeries = List(30) { 1.5 }
+        val resLine = AutoTrendline(
+            isSupport = false,
+            start = TrendlinePoint(barIndex = 2, price = 112.0),
+            end = TrendlinePoint(barIndex = 28, price = 109.4),
+            projectedCurrentPrice = 109.3,
+            slopePerBar = -0.10,
+            touches = 3,
+            status = "Resistance Cap",
+            breakoutTriggered = false
+        )
+        val supLine = AutoTrendline(
+            isSupport = true,
+            start = TrendlinePoint(barIndex = 14, price = 101.0),
+            end = TrendlinePoint(barIndex = 28, price = 104.5),
+            projectedCurrentPrice = 104.75,
+            slopePerBar = 0.25,
+            touches = 3,
+            status = "Rising Support",
+            breakoutTriggered = false
+        )
+
+        val patterns = ChartPatternAndTrendEngine.detectPatternsWithHistoricalOdds(
+            bars = bars,
+            atrSeries = atrSeries,
+            atr = 1.5,
+            trendlines = listOf(resLine, supLine),
+            currencySymbol = "$",
+            exchange = "NASDAQ",
+            symbol = "NVDA"
+        )
+        assertTrue(patterns.any { it.name == "Symmetrical Coil" })
     }
 }

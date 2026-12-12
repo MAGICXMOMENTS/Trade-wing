@@ -11,6 +11,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.data.firebase.isPlaceholderFirebaseValue
 import com.example.data.firebase.readStringResourceSafely
@@ -19,6 +20,7 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -154,12 +156,37 @@ fun onGoogleSignInClicked(
 
     scope.launch {
         try {
-            val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
-            val request = GetCredentialRequest.Builder()
-                .addCredentialOption(signInOption)
-                .build()
+            val cred = try {
+                val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+                val request = GetCredentialRequest.Builder()
+                    .addCredentialOption(signInOption)
+                    .build()
+                credentialManager.getCredential(activity, request).credential
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GetCredentialCancellationException) {
+                throw e
+            } catch (e: NoCredentialException) {
+                throw e
+            } catch (e: GetCredentialException) {
+                Log.w(AUTH_TAG, "GetSignInWithGoogleOption failed (${e.type}); retrying via GetGoogleIdOption", e)
+                withContext(NonCancellable) {
+                    try {
+                        credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                    } catch (_: Throwable) {
+                    }
+                }
+                val fallbackOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(clientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(fallbackOption)
+                    .build()
+                credentialManager.getCredential(activity, fallbackRequest).credential
+            }
 
-            val cred = credentialManager.getCredential(activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
@@ -193,9 +220,25 @@ fun onGoogleSignInClicked(
             onAuthError(if (sha1 != null) "$baseMsg (APK SHA-1: $sha1)" else baseMsg)
         } catch (t: Throwable) {
             Log.e(AUTH_TAG, "Google Sign-In failed", t)
+            val rawMsg = t.localizedMessage ?: t.message ?: "Sign in failed"
+            val isInternal = (t as? FirebaseAuthException)?.errorCode == "ERROR_INTERNAL_ERROR" ||
+                rawMsg.contains("internal error", ignoreCase = true) ||
+                rawMsg.contains("INTERNAL_ERROR", ignoreCase = true)
+            if (isInternal) {
+                withContext(NonCancellable) {
+                    try {
+                        credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
             val sha1 = getApkSigningSha1(context)
-            val msg = t.localizedMessage ?: "Sign in failed"
-            onAuthError(if (sha1 != null) "$msg (APK SHA-1: $sha1)" else msg)
+            val userMsg = if (isInternal) {
+                "Google Sign-In hit a Play Services / Firebase internal error. Check internet connectivity, device date/time, and ensure this build's SHA-1 is registered in Firebase Console."
+            } else {
+                rawMsg
+            }
+            onAuthError(if (sha1 != null) "$userMsg (APK SHA-1: $sha1)" else userMsg)
         }
     }
 }

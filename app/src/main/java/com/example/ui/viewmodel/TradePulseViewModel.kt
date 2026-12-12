@@ -107,6 +107,15 @@ class TradePulseViewModel(
     private val _searchResultsState = MutableStateFlow<UiState<List<SymbolSearchResult>>>(UiState.Idle)
     val searchResultsState: StateFlow<UiState<List<SymbolSearchResult>>> = _searchResultsState.asStateFlow()
 
+    private val _aiLabSearchQuery = MutableStateFlow("")
+    val aiLabSearchQuery: StateFlow<String> = _aiLabSearchQuery.asStateFlow()
+
+    private val _aiLabSearchAssetFilter = MutableStateFlow<AssetClass?>(null)
+    val aiLabSearchAssetFilter: StateFlow<AssetClass?> = _aiLabSearchAssetFilter.asStateFlow()
+
+    private val _aiLabSearchResultsState = MutableStateFlow<UiState<List<SymbolSearchResult>>>(UiState.Idle)
+    val aiLabSearchResultsState: StateFlow<UiState<List<SymbolSearchResult>>> = _aiLabSearchResultsState.asStateFlow()
+
     private val _selectedSymbol = MutableStateFlow("NVDA")
     val selectedSymbol: StateFlow<String> = _selectedSymbol.asStateFlow()
 
@@ -174,6 +183,7 @@ class TradePulseViewModel(
     val isDetailRefreshing: StateFlow<Boolean> = _isDetailRefreshing.asStateFlow()
 
     private var searchJob: Job? = null
+    private var aiLabSearchJob: Job? = null
     private var intelligenceJob: Job? = null
     private var liveStreamJob: Job? = null
     private var analyticsRecomputeJob: Job? = null
@@ -191,6 +201,7 @@ class TradePulseViewModel(
     private var marketsRefreshSeq = 0L
     private var scannerRefreshSeq = 0L
     private var detailRefreshSeq = 0L
+    private var intelRequestSeq = 0L
     private var userManuallyChangedTimeframe = false
     private var appliedSavedTimeframe = false
 
@@ -216,10 +227,11 @@ class TradePulseViewModel(
                             val prefTf = ChartTimeframe.fromLabel(label)
                             if (prefTf != _selectedTimeframe.value) {
                                 _selectedTimeframe.value = prefTf
+                                liveStreamJob?.cancel()
+                                liveStreamJob = null
+                                activeStreamKey = ""
+                                analyticsRecomputeJob?.cancel()
                                 loadStockIntelligence(_selectedSymbol.value, _selectedExchange.value, prefTf)
-                                if (liveStreamDesired && _isLiveChartEnabled.value) {
-                                    startLiveChartStream(forceRestart = true)
-                                }
                             }
                         }
                     }
@@ -255,7 +267,7 @@ class TradePulseViewModel(
                         )
                         if (fetched.isNotEmpty()) {
                             _liveQuoteMap.value = _liveQuoteMap.value.toMutableMap().apply {
-                                putAll(fetched)
+                                fetched.values.forEach { putQuoteWithExchangeKeys(this, it, prefEx) }
                             }
                             val currentMarket = (_marketQuotesState.value as? UiState.Success)?.data
                             if (currentMarket != null) {
@@ -419,16 +431,7 @@ class TradePulseViewModel(
                 val overview = marketRepo.getMarketOverviewQuotes(extra, preferredExchanges)
                 val map = mutableMapOf<String, TradingViewQuote>()
                 for (q in overview) {
-                    val symKey = q.symbol.uppercase()
-                    val prefEx = preferredExchanges[symKey]
-                        ?: preferredExchanges["$symKey.NS"]
-                        ?: preferredExchanges["$symKey.BO"]
-                    val existing = map[symKey]
-                    val newMatchesPref = !prefEx.isNullOrBlank() && q.exchange.equals(prefEx, ignoreCase = true)
-                    val existingMatchesPref = !prefEx.isNullOrBlank() && existing?.exchange.equals(prefEx, ignoreCase = true)
-                    if (existing == null || (newMatchesPref && !existingMatchesPref)) {
-                        map[symKey] = q
-                    }
+                    putQuoteWithExchangeKeys(map, q, preferredExchanges)
                 }
 
                 val missing = extra.filter { sym ->
@@ -439,7 +442,7 @@ class TradePulseViewModel(
                 }
                 val fetchedExtraQuotes = if (missing.isNotEmpty()) {
                     val fetched = marketRepo.getQuotesForSymbols(missing, preferredExchanges)
-                    map.putAll(fetched)
+                    fetched.values.forEach { putQuoteWithExchangeKeys(map, it, preferredExchanges) }
                     fetched.values.toList()
                 } else emptyList()
 
@@ -526,6 +529,61 @@ class TradePulseViewModel(
         }
     }
 
+    fun selectAiLabSearchAssetFilter(filter: AssetClass?) {
+        _aiLabSearchAssetFilter.value = filter
+        if (_aiLabSearchQuery.value.trim().isNotEmpty()) {
+            onAiLabSearchQueryChanged(_aiLabSearchQuery.value)
+        }
+    }
+
+    fun refreshAiLabSearchResults() {
+        val q = _aiLabSearchQuery.value
+        if (q.trim().isEmpty()) return
+        aiLabSearchJob?.cancel()
+        val activeFilter = _aiLabSearchAssetFilter.value
+        aiLabSearchJob = viewModelScope.launch {
+            if (_aiLabSearchResultsState.value !is UiState.Success) {
+                _aiLabSearchResultsState.value = UiState.Loading
+            }
+            try {
+                val results = marketRepo.searchStocks(q, activeFilter)
+                _aiLabSearchResultsState.value = UiState.Success(results)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI Lab symbol search refresh error", e)
+                if (_aiLabSearchResultsState.value !is UiState.Success) {
+                    _aiLabSearchResultsState.value = UiState.Error(e.localizedMessage ?: "Search failed")
+                } else {
+                    _feedbackMessage.value = e.localizedMessage ?: "Search refresh failed"
+                }
+            }
+        }
+    }
+
+    fun onAiLabSearchQueryChanged(query: String) {
+        _aiLabSearchQuery.value = query
+        aiLabSearchJob?.cancel()
+        if (query.trim().isEmpty()) {
+            _aiLabSearchResultsState.value = UiState.Idle
+            return
+        }
+        val activeFilter = _aiLabSearchAssetFilter.value
+        aiLabSearchJob = viewModelScope.launch {
+            delay(240L)
+            _aiLabSearchResultsState.value = UiState.Loading
+            try {
+                val results = marketRepo.searchStocks(query, activeFilter)
+                _aiLabSearchResultsState.value = UiState.Success(results)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI Lab symbol search error", e)
+                _aiLabSearchResultsState.value = UiState.Error(e.localizedMessage ?: "Search failed")
+            }
+        }
+    }
+
     fun selectStock(symbol: String, exchange: String = "", timeframe: ChartTimeframe = _selectedTimeframe.value) {
         val raw = symbol.trim().uppercase()
         if (raw.isBlank()) return
@@ -539,9 +597,8 @@ class TradePulseViewModel(
                 ?: ""
         }
         val changedSymbol = !symbolsMatchLoose(clean, resolvedExchange, _selectedSymbol.value, _selectedExchange.value)
-        if (timeframe != _selectedTimeframe.value) {
-            userManuallyChangedTimeframe = true
-        }
+        val changedTimeframe = timeframe != _selectedTimeframe.value
+        userManuallyChangedTimeframe = true
         _selectedSymbol.value = clean
         _selectedExchange.value = resolvedExchange
         _selectedTimeframe.value = timeframe
@@ -549,24 +606,33 @@ class TradePulseViewModel(
         _chartVisibleStart.value = 0
         _chartVisibleCount.value = null
         if (changedSymbol) {
+            forecastJob?.cancel()
+            forecastJob = null
             _aiForecastState.value = UiState.Idle
         }
-        loadStockIntelligence(clean, resolvedExchange, timeframe)
-        if (liveStreamDesired && _isLiveChartEnabled.value) {
-            startLiveChartStream()
+        if (changedSymbol || changedTimeframe) {
+            liveStreamJob?.cancel()
+            liveStreamJob = null
+            activeStreamKey = ""
+            analyticsRecomputeJob?.cancel()
         }
+        loadStockIntelligence(clean, resolvedExchange, timeframe)
     }
 
     fun selectTimeframe(timeframe: ChartTimeframe) {
         userManuallyChangedTimeframe = true
+        val changed = timeframe != _selectedTimeframe.value
         _selectedTimeframe.value = timeframe
         _selectedChartBarIdx.value = null
         _chartVisibleStart.value = 0
         _chartVisibleCount.value = null
-        loadStockIntelligence(_selectedSymbol.value, _selectedExchange.value, timeframe)
-        if (liveStreamDesired && _isLiveChartEnabled.value) {
-            startLiveChartStream()
+        if (changed) {
+            liveStreamJob?.cancel()
+            liveStreamJob = null
+            activeStreamKey = ""
+            analyticsRecomputeJob?.cancel()
         }
+        loadStockIntelligence(_selectedSymbol.value, _selectedExchange.value, timeframe)
     }
 
     fun setDetailChartActive(active: Boolean) {
@@ -734,7 +800,7 @@ class TradePulseViewModel(
                     _stockIntelligenceState.value = UiState.Success(patchedBundle)
                     _lastChartUpdatedMs.value = tick.timestampMs
                     _liveQuoteMap.value = _liveQuoteMap.value.toMutableMap().apply {
-                        put(updatedQuote.symbol.uppercase(), updatedQuote)
+                        putQuoteWithExchangeKeys(this, updatedQuote)
                     }
 
                     // Cold path: throttle heavy quant/ML/RL recalculation cleanly off the tick path
@@ -798,16 +864,22 @@ class TradePulseViewModel(
         timeframe: ChartTimeframe = _selectedTimeframe.value,
         forceRefresh: Boolean = false
     ) {
+        val requestSeq = ++intelRequestSeq
         intelligenceJob?.cancel()
         intelligenceJob = viewModelScope.launch {
-            val hasLoadedData = _stockIntelligenceState.value is UiState.Success
-            if (!hasLoadedData) {
+            val currentLoaded = (_stockIntelligenceState.value as? UiState.Success)?.data
+            val isSameTarget = currentLoaded != null &&
+                symbolsMatchLoose(currentLoaded.quote.symbol, currentLoaded.quote.exchange, symbol, exchange) &&
+                currentLoaded.timeframe == timeframe
+            if (!isSameTarget) {
+                analyticsRecomputeJob?.cancel()
                 _stockIntelligenceState.value = UiState.Loading
             }
             _isChartLoading.value = true
             val fetchStartedMs = System.currentTimeMillis()
             try {
                 val bundle = marketRepo.loadStockIntelligence(symbol, exchange, timeframe, forceRefresh)
+                if (requestSeq != intelRequestSeq) return@launch
                 if (_selectedExchange.value.isBlank() && bundle.quote.exchange.isNotBlank()) {
                     _selectedExchange.value = bundle.quote.exchange
                 }
@@ -839,8 +911,11 @@ class TradePulseViewModel(
                 _stockIntelligenceState.value = UiState.Success(mergedBundle)
                 _lastChartUpdatedMs.value = System.currentTimeMillis()
                 _liveQuoteMap.value = _liveQuoteMap.value.toMutableMap().apply {
-                    put(mergedBundle.quote.symbol.uppercase(), mergedBundle.quote)
-                    put(symbol.trim().uppercase().substringAfter(':'), mergedBundle.quote)
+                    putQuoteWithExchangeKeys(this, mergedBundle.quote)
+                    val requestedClean = symbol.trim().uppercase().substringAfter(':')
+                    if (requestedClean.isNotBlank()) {
+                        put(requestedClean, mergedBundle.quote)
+                    }
                 }
                 if (liveStreamDesired && _isLiveChartEnabled.value &&
                     symbolsMatchLoose(symbol, exchange, _selectedSymbol.value, _selectedExchange.value) &&
@@ -851,16 +926,19 @@ class TradePulseViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to load intelligence for $symbol", e)
-                if (!hasLoadedData) {
+                if (requestSeq != intelRequestSeq) return@launch
+                Log.e(TAG, "Failed to load intelligence for $symbol (${timeframe.label})", e)
+                if (!isSameTarget) {
                     _stockIntelligenceState.value = UiState.Error(
-                        e.localizedMessage ?: "Unable to fetch historical data for $symbol."
+                        e.localizedMessage ?: "Unable to fetch ${timeframe.label} historical data for $symbol."
                     )
                 } else {
                     _feedbackMessage.value = e.localizedMessage ?: "Live chart refresh failed"
                 }
             } finally {
-                _isChartLoading.value = false
+                if (requestSeq == intelRequestSeq) {
+                    _isChartLoading.value = false
+                }
             }
         }
     }
@@ -871,6 +949,8 @@ class TradePulseViewModel(
             _aiForecastState.value = UiState.Error("Load a stock's historical market telemetry first.")
             return
         }
+        val targetSym = intel.quote.symbol
+        val targetEx = intel.quote.exchange
         forecastJob?.cancel()
         forecastJob = viewModelScope.launch {
             _aiForecastState.value = UiState.Loading
@@ -882,16 +962,48 @@ class TradePulseViewModel(
                     riskProfile = riskProfileState.value,
                     quantPrediction = intel.prediction
                 )
-                _aiForecastState.value = UiState.Success(forecast)
+                if (symbolsMatchLoose(targetSym, targetEx, _selectedSymbol.value, _selectedExchange.value)) {
+                    _aiForecastState.value = UiState.Success(forecast)
+                }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI forecast timed out", e)
-                _aiForecastState.value = UiState.Error("AI forecast timed out after 60s. Please retry.")
+                if (symbolsMatchLoose(targetSym, targetEx, _selectedSymbol.value, _selectedExchange.value)) {
+                    _aiForecastState.value = UiState.Error("AI forecast timed out after 60s. Please retry.")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI forecast failed", e)
-                _aiForecastState.value = UiState.Error(e.localizedMessage ?: "AI forecast generation failed.")
+                if (symbolsMatchLoose(targetSym, targetEx, _selectedSymbol.value, _selectedExchange.value)) {
+                    _aiForecastState.value = UiState.Error(e.localizedMessage ?: "AI forecast generation failed.")
+                }
             }
+        }
+    }
+
+    private fun putQuoteWithExchangeKeys(
+        map: MutableMap<String, TradingViewQuote>,
+        quote: TradingViewQuote,
+        preferredExchanges: Map<String, String> = emptyMap()
+    ) {
+        val symKey = quote.symbol.trim().uppercase().substringAfter(':')
+        if (symKey.isBlank()) return
+        val baseKey = normalizeBaseTicker(symKey)
+        val ex = quote.exchange.trim().uppercase()
+        if (ex.isNotBlank()) {
+            map["${symKey}_$ex"] = quote
+            if (baseKey.isNotBlank()) map["${baseKey}_$ex"] = quote
+        }
+        val prefEx = preferredExchanges[symKey]
+            ?: preferredExchanges["$symKey.NS"]
+            ?: preferredExchanges["$symKey.BO"]
+            ?: preferredExchanges[baseKey]
+        val existing = map[symKey]
+        val newMatchesPref = !prefEx.isNullOrBlank() && ex.equals(prefEx, ignoreCase = true)
+        val existingMatchesPref = !prefEx.isNullOrBlank() && existing?.exchange.equals(prefEx, ignoreCase = true)
+        if (existing == null || newMatchesPref || !existingMatchesPref) {
+            map[symKey] = quote
+            if (baseKey.isNotBlank()) map[baseKey] = quote
         }
     }
 

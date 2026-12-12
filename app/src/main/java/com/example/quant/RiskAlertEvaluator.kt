@@ -179,6 +179,16 @@ object RiskAlertEvaluator {
                             )
                         )
                     }
+                } else if (-quote.changePct >= rule.thresholdValue) {
+                    alerts.add(
+                        TriggeredRiskAlert(
+                            id = "rule_${rule.id}",
+                            symbol = rule.symbol,
+                            title = "${rule.symbol} Drop >= ${fmtNum(rule.thresholdValue)}%",
+                            detail = "Session decline reached ${fmtNum(-quote.changePct)}% at $curr${fmtPrice(quote.price, ex, quote.symbol)}.",
+                            severity = AlertSeverity.WARNING
+                        )
+                    )
                 }
                 AlertType.SIGNAL_FLIP -> {
                     if (quote.tvRecommendAll <= -0.25) {

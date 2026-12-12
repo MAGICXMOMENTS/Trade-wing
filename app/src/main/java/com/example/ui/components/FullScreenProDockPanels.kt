@@ -214,9 +214,31 @@ fun FullScreenTradePlannerPanel(
             FilterChip(
                 selected = false,
                 onClick = {
+                    val riskDist = abs(technicals.currentPrice - technicals.stopLossLevel)
+                        .coerceAtLeast(technicals.atr14 * 1.2)
+                        .coerceAtLeast(technicals.currentPrice * 0.002)
+                    val rewardDist = abs(technicals.takeProfit1 - technicals.currentPrice)
+                        .coerceAtLeast(riskDist * 1.8)
                     onEntryChange(formatAssetNumber(technicals.currentPrice, exchange = exchange, symbol = symbol))
-                    onStopLossChange(formatAssetNumber(technicals.stopLossLevel, exchange = exchange, symbol = symbol))
-                    onTargetChange(formatAssetNumber(technicals.takeProfit1, exchange = exchange, symbol = symbol))
+                    if (isLong) {
+                        val sl = if (technicals.stopLossLevel > 0.0 && technicals.stopLossLevel < technicals.currentPrice) {
+                            technicals.stopLossLevel
+                        } else (technicals.currentPrice - riskDist).coerceAtLeast(1e-7)
+                        val tp = if (technicals.takeProfit1 > technicals.currentPrice) {
+                            technicals.takeProfit1
+                        } else technicals.currentPrice + rewardDist
+                        onStopLossChange(formatAssetNumber(sl, exchange = exchange, symbol = symbol))
+                        onTargetChange(formatAssetNumber(tp, exchange = exchange, symbol = symbol))
+                    } else {
+                        val sl = if (technicals.stopLossLevel > technicals.currentPrice) {
+                            technicals.stopLossLevel
+                        } else technicals.currentPrice + riskDist
+                        val tp = if (technicals.takeProfit1 > 0.0 && technicals.takeProfit1 < technicals.currentPrice) {
+                            technicals.takeProfit1
+                        } else (technicals.currentPrice - rewardDist).coerceAtLeast(1e-7)
+                        onStopLossChange(formatAssetNumber(sl, exchange = exchange, symbol = symbol))
+                        onTargetChange(formatAssetNumber(tp, exchange = exchange, symbol = symbol))
+                    }
                 },
                 label = { Text("Reset Auto ATR") }
             )
@@ -328,8 +350,11 @@ fun FullScreenTradePlannerPanel(
         ) {
             OutlinedButton(
                 onClick = {
-                    onSetPriceAlert(AlertType.STOP_LOSS, stopLoss, "$symbol Full-Chart Stop-Loss")
+                    val slType = if (stopLoss > entry) AlertType.TAKE_PROFIT else AlertType.STOP_LOSS
+                    val dirNote = if (isLong) "Long Stop-Loss" else "Short Stop-Loss"
+                    onSetPriceAlert(slType, stopLoss, "$symbol $dirNote")
                 },
+                enabled = stopLoss > 0.0 && entry > 0.0,
                 border = BorderStroke(1.dp, BearCoral.copy(alpha = 0.65f)),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier.weight(1f).height(48.dp)
@@ -340,8 +365,11 @@ fun FullScreenTradePlannerPanel(
             }
             OutlinedButton(
                 onClick = {
-                    onSetPriceAlert(AlertType.TAKE_PROFIT, target, "$symbol Full-Chart Target")
+                    val tpType = if (target < entry) AlertType.STOP_LOSS else AlertType.TAKE_PROFIT
+                    val dirNote = if (isLong) "Long Target" else "Short Target"
+                    onSetPriceAlert(tpType, target, "$symbol $dirNote")
                 },
+                enabled = target > 0.0 && entry > 0.0,
                 border = BorderStroke(1.dp, BullEmerald.copy(alpha = 0.65f)),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier.weight(1f).height(48.dp)
@@ -352,6 +380,7 @@ fun FullScreenTradePlannerPanel(
             }
             Button(
                 onClick = { onTrackTrade(shares, entry, stopLoss, target, riskPct) },
+                enabled = shares > 0.0 && entry > 0.0 && stopLoss > 0.0 && target > 0.0,
                 colors = ButtonDefaults.buttonColors(containerColor = AiCyan, contentColor = ObsidianBg),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier.weight(1.15f).height(48.dp).testTag("planner_track_trade_button")

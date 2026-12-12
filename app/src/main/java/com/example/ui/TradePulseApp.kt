@@ -6,6 +6,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,8 +54,10 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -112,6 +116,7 @@ import com.example.ui.theme.BearCoral
 import com.example.ui.theme.BearCoralDim
 import com.example.ui.theme.BullEmerald
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.TerminalBorder
 import com.example.ui.theme.TerminalSurface
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
@@ -491,7 +496,7 @@ private fun AuthenticatedShell(
         Scaffold(
             containerColor = ObsidianBg,
             contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            snackbarHost = { if (!isFullScreenChartOpen) SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
                 if (showTopLevelNav && !useRail) {
                     NavigationBar(containerColor = TerminalSurface) {
@@ -638,6 +643,7 @@ private fun AuthenticatedShell(
                 }
             }
             val currentSuccess = (stockIntelState as? UiState.Success)?.data
+                ?.takeIf { it.timeframe == selectedTimeframe }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -715,12 +721,13 @@ private fun AuthenticatedShell(
                     )
                 } else {
                     BackHandler { viewModel.closeFullScreenChart() }
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(ObsidianBg)
                             .windowInsetsPadding(WindowInsets.safeDrawing)
-                            .padding(16.dp)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -728,7 +735,7 @@ private fun AuthenticatedShell(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "$selectedSymbol • Full-Screen Terminal",
+                                text = "$selectedSymbol • ${selectedTimeframe.label} Terminal",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -739,19 +746,60 @@ private fun AuthenticatedShell(
                                 Icon(Icons.Filled.Close, contentDescription = "Close Full-Screen Chart")
                             }
                         }
-                        Box(
-                            modifier = Modifier.align(Alignment.Center).widthIn(max = 520.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            when (val st = stockIntelState) {
-                                is UiState.Error -> ErrorCard(
-                                    message = st.message,
-                                    onRetry = { viewModel.loadStockIntelligence(forceRefresh = true) }
-                                )
-                                else -> LoadingCard("Loading real-time OHLCV chart for $selectedSymbol...")
+                            ChartTimeframe.entries.forEach { tf ->
+                                val selected = selectedTimeframe == tf
+                                Surface(
+                                    color = if (selected) AiCyanDim else TerminalSurface,
+                                    border = BorderStroke(1.dp, if (selected) AiCyan.copy(alpha = 0.7f) else TerminalBorder),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .clickable { viewModel.selectTimeframe(tf) }
+                                        .testTag("fs_fallback_tf_${tf.name.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = tf.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) AiCyan else TextSecondary,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(modifier = Modifier.widthIn(max = 520.dp)) {
+                                when (val st = stockIntelState) {
+                                    is UiState.Error -> ErrorCard(
+                                        message = st.message,
+                                        onRetry = { viewModel.loadStockIntelligence(forceRefresh = true) }
+                                    )
+                                    else -> LoadingCard("Loading ${selectedTimeframe.label} OHLCV chart for $selectedSymbol...")
+                                }
                             }
                         }
                     }
                 }
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 16.dp, vertical = 54.dp)
+                        .zIndex(25f)
+                )
             }
         }
 

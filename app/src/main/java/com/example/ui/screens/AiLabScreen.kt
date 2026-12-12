@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,20 +17,30 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,15 +52,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.AssetClass
 import com.example.data.model.PositionStatus
 import com.example.data.model.RlPolicyResult
 import com.example.data.model.UiState
 import com.example.data.model.formatAssetNumber
+import com.example.data.model.watchlistSymbolsMatch
 import com.example.data.remote.currencyFor
+import com.example.data.remote.isIndianStock
 import com.example.quant.StrongPredictionResult
 import com.example.ui.components.CompactPillTab
 import com.example.ui.components.ErrorCard
@@ -98,9 +115,16 @@ fun AiLabScreen(
     val watchlistUi by viewModel.watchlistState.collectAsStateWithLifecycle()
     val riskProfile by viewModel.riskProfileState.collectAsStateWithLifecycle()
     val isDetailRefreshing by viewModel.isDetailRefreshing.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.aiLabSearchQuery.collectAsStateWithLifecycle()
+    val searchAssetFilter by viewModel.aiLabSearchAssetFilter.collectAsStateWithLifecycle()
+    val searchUi by viewModel.aiLabSearchResultsState.collectAsStateWithLifecycle()
+    val focusManager = LocalFocusManager.current
 
     var activeTab by remember { mutableStateOf(AiLabWorkspaceTab.AI_FORECAST) }
 
+    val watchlistItems = remember(watchlistUi) {
+        (watchlistUi as? UiState.Success)?.data.orEmpty()
+    }
     val quickTickers = remember(positionsUi, watchlistUi, selectedSymbol) {
         val pos = (positionsUi as? UiState.Success)?.data
             ?.filter { it.statusEnum() == PositionStatus.ACTIVE }?.map { it.symbol }.orEmpty()
@@ -160,28 +184,219 @@ fun AiLabScreen(
             }
 
             item {
-                Row(
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { viewModel.onAiLabSearchQueryChanged(it) },
+                    placeholder = {
+                        Text(
+                            text = "Search any stock, crypto, forex, commodity...",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = "Search Symbol",
+                            tint = TextSecondary
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    viewModel.onAiLabSearchQueryChanged("")
+                                    focusManager.clearFocus()
+                                },
+                                modifier = Modifier.testTag("ailab_clear_search_button")
+                            ) {
+                                Icon(Icons.Filled.Clear, contentDescription = "Clear Search")
+                            }
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            val topHit = (searchUi as? UiState.Success)?.data?.firstOrNull()
+                            if (topHit != null) {
+                                viewModel.onAiLabSearchQueryChanged("")
+                                focusManager.clearFocus()
+                                viewModel.selectStock(topHit.symbol, topHit.exchange)
+                            } else if (searchQuery.isNotBlank()) {
+                                viewModel.refreshAiLabSearchResults()
+                            }
+                        }
+                    ),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = TerminalSurface,
+                        unfocusedContainerColor = TerminalSurface,
+                        focusedBorderColor = AiCyan,
+                        unfocusedBorderColor = TerminalBorder
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    quickTickers.forEach { sym ->
+                        .testTag("ailab_search_input")
+                )
+            }
+
+            if (searchQuery.isNotBlank()) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         CompactPillTab(
-                            label = sym,
-                            selected = sym.equals(selectedSymbol, ignoreCase = true),
-                            onClick = { viewModel.selectStock(sym) }
+                            label = "All",
+                            selected = searchAssetFilter == null,
+                            onClick = { viewModel.selectAiLabSearchAssetFilter(null) },
+                            modifier = Modifier.testTag("ailab_search_filter_all")
+                        )
+                        AssetClass.entries.forEach { ac ->
+                            CompactPillTab(
+                                label = ac.label,
+                                selected = searchAssetFilter == ac,
+                                onClick = { viewModel.selectAiLabSearchAssetFilter(ac) },
+                                modifier = Modifier.testTag("ailab_search_filter_${ac.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
+                when (val s = searchUi) {
+                    is UiState.Loading -> item { LoadingCard("Searching global markets...") }
+                    is UiState.Error -> item { ErrorCard(s.message, onRetry = { viewModel.refreshAiLabSearchResults() }) }
+                    is UiState.Success -> {
+                        if (s.data.isEmpty()) {
+                            item {
+                                Text(
+                                    text = "No matching symbols found.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextSecondary
+                                )
+                            }
+                        } else {
+                            items(s.data, key = { "ailab_${it.exchange}:${it.symbol}" }) { hit ->
+                                val inWatchlist = watchlistItems.any {
+                                    watchlistSymbolsMatch(it.symbol, it.exchange, hit.symbol, hit.exchange)
+                                }
+                                val isInd = isIndianStock(hit.exchange, hit.symbol)
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = TerminalSurface),
+                                    border = BorderStroke(1.dp, TerminalBorder),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            viewModel.onAiLabSearchQueryChanged("")
+                                            focusManager.clearFocus()
+                                            viewModel.selectStock(hit.symbol, hit.exchange)
+                                        }
+                                        .testTag("ailab_search_result_${hit.symbol}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "${hit.symbol} • ${hit.exchange}",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Surface(
+                                                    color = AiCyanDim,
+                                                    shape = RoundedCornerShape(5.dp)
+                                                ) {
+                                                    Text(
+                                                        text = hit.assetClass.shortBadge,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = AiCyan,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                                if (isInd) {
+                                                    Surface(
+                                                        color = BullEmeraldDim,
+                                                        shape = RoundedCornerShape(5.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "INR",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = BullEmerald,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Text(
+                                                text = hit.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                viewModel.toggleWatchlist(
+                                                    hit.symbol,
+                                                    hit.exchange,
+                                                    hit.description,
+                                                    hit.assetClass.label
+                                                )
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = if (inWatchlist) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                                contentDescription = "Toggle Watchlist",
+                                                tint = if (inWatchlist) RiskAmber else TextSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            } else {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        quickTickers.forEach { sym ->
+                            CompactPillTab(
+                                label = sym,
+                                selected = sym.equals(selectedSymbol, ignoreCase = true),
+                                onClick = { viewModel.selectStock(sym) }
+                            )
+                        }
+                        CompactPillTab(
+                            label = "+ Browse",
+                            selected = false,
+                            onClick = onOpenMarkets
                         )
                     }
-                    CompactPillTab(
-                        label = "+ Browse",
-                        selected = false,
-                        onClick = onOpenMarkets
-                    )
                 }
             }
 
-            when (val intel = intelState) {
+            if (searchQuery.isBlank()) when (val intel = intelState) {
                 is UiState.Loading -> item { LoadingCard("Training Q-learning policy & multi-factor predictions...") }
                 is UiState.Error -> item { ErrorCard(intel.message, onRetry = { viewModel.loadStockIntelligence(forceRefresh = true) }) }
                 is UiState.Success -> {
