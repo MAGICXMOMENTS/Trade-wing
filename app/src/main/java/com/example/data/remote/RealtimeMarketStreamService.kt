@@ -7,18 +7,19 @@ import com.example.data.model.OhlcvBar
 import com.example.data.model.RealtimeTickUpdate
 import com.example.data.model.candleDurationSeconds
 import com.example.data.model.detectAssetClass
-import com.example.data.model.isExtendedHoursOrOpen
+import com.example.data.model.isExchangeMarketOpen
 import com.example.data.model.toCanonicalTvTicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -86,7 +87,8 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
 
         if (rawBars.size < 5) return@withContext null
 
-        val filteredBars = filterBarsForTimeframe(rawBars, timeframe)
+        val assetClass = detectAssetClass(symbol, exchange)
+        val filteredBars = filterBarsForTimeframe(rawBars, timeframe, assetClass)
         if (filteredBars.isEmpty()) return@withContext null
 
         var livePrice = filteredBars.last().close
@@ -116,7 +118,8 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
             previousClose = prevClose,
             companyName = "${pair.removeSuffix("USDT").removeSuffix("USDC")} / Tether",
             exchangeName = exchange.ifBlank { "BINANCE" }.uppercase(),
-            bars = filteredBars
+            bars = filteredBars,
+            exchangeTimezoneName = "UTC"
         )
     }
 
@@ -125,165 +128,288 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
         displaySymbol: String,
         exchange: String,
         timeframe: ChartTimeframe,
-        timeoutMs: Long = 4_000L
+        timeoutMs: Long = 4_200L,
+        resolutionOverride: String? = null
     ): HistoricalChartPayload? = withContext(Dispatchers.IO) {
         if (tvTicker.isBlank() || !tvTicker.contains(':')) return@withContext null
 
-        val resolution = tvResolution(timeframe)
-        val barCount = requestedBarCount(timeframe)
+        val resolution = resolutionOverride ?: tvResolution(timeframe)
+        val barCount = if (resolutionOverride != null) 480 else requestedBarCount(timeframe)
+        val assetClass = detectAssetClass(displaySymbol, exchange.ifBlank { tvTicker.substringBefore(':') })
 
-        withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine<HistoricalChartPayload?> { cont ->
-                val sessionSuffix = UUID.randomUUID().toString().replace("-", "").take(10)
-                val chartSession = "cs_$sessionSuffix"
-                val quoteSession = "qs_$sessionSuffix"
-                val barsMap = LinkedHashMap<Long, OhlcvBar>()
-                var quoteLastPrice: Double? = null
-                var quotePrevClose: Double? = null
-                var quoteChangePct: Double? = null
-                var quoteDesc: String? = null
-                var quoteEx: String? = null
-                var completed = false
+        val primary = fetchTradingViewSingleResolution(
+            tvTicker = tvTicker,
+            displaySymbol = displaySymbol,
+            exchange = exchange,
+            assetClass = assetClass,
+            timeframe = timeframe,
+            resolution = resolution,
+            barCount = barCount,
+            timeoutMs = timeoutMs
+        )
 
-                fun finish(payload: HistoricalChartPayload?) {
-                    if (!completed && cont.isActive) {
-                        completed = true
-                        cont.resume(payload)
+        if (resolutionOverride == null && timeframe == ChartTimeframe.MAX && primary != null && primary.bars.size < 12) {
+            val weekly = fetchTradingViewSingleResolution(
+                tvTicker = tvTicker,
+                displaySymbol = displaySymbol,
+                exchange = exchange,
+                assetClass = assetClass,
+                timeframe = timeframe,
+                resolution = "1W",
+                barCount = 480,
+                timeoutMs = timeoutMs
+            )
+            if (weekly != null && weekly.bars.size > primary.bars.size) {
+                if (weekly.bars.size >= 8) return@withContext weekly
+                val daily = fetchTradingViewSingleResolution(
+                    tvTicker = tvTicker,
+                    displaySymbol = displaySymbol,
+                    exchange = exchange,
+                    assetClass = assetClass,
+                    timeframe = timeframe,
+                    resolution = "1D",
+                    barCount = 480,
+                    timeoutMs = timeoutMs
+                )
+                return@withContext if (daily != null && daily.bars.size > weekly.bars.size) daily else weekly
+            }
+        }
+        primary
+    }
+
+    private suspend fun fetchTradingViewSingleResolution(
+        tvTicker: String,
+        displaySymbol: String,
+        exchange: String,
+        assetClass: AssetClass,
+        timeframe: ChartTimeframe,
+        resolution: String,
+        barCount: Int,
+        timeoutMs: Long
+    ): HistoricalChartPayload? = coroutineScope {
+        val wsRef = AtomicReference<WebSocket?>(null)
+        val barsMap = LinkedHashMap<Long, OhlcvBar>()
+        val quoteLastPrice = AtomicReference<Double?>(null)
+        val quotePrevClose = AtomicReference<Double?>(null)
+        val quoteChangePct = AtomicReference<Double?>(null)
+        val quoteDesc = AtomicReference<String?>(null)
+        val quoteEx = AtomicReference<String?>(null)
+        val resolvedTimezone = AtomicReference("")
+        val resolvedExchange = AtomicReference("")
+        val resolvedDesc = AtomicReference("")
+        val done = AtomicBoolean(false)
+
+        val result = suspendCancellableCoroutine<HistoricalChartPayload?> { cont ->
+            val sessionSuffix = UUID.randomUUID().toString().replace("-", "").take(10)
+            val chartSession = "cs_$sessionSuffix"
+            val quoteSession = "qs_$sessionSuffix"
+            val retriedPlainSpec = AtomicBoolean(false)
+            val currentSymbolRef = AtomicReference("sds_sym_1")
+            val currentSeriesRef = AtomicReference("sds_1")
+
+            fun finish(payload: HistoricalChartPayload?, wsToClose: WebSocket? = wsRef.get()) {
+                if (done.compareAndSet(false, true)) {
+                    runCatching { wsToClose?.close(1000, "done") }
+                    if (cont.isActive) cont.resume(payload)
+                }
+            }
+
+            fun completeFromBars(wsToClose: WebSocket? = wsRef.get()) {
+                val sorted = synchronized(barsMap) {
+                    if (barsMap.isEmpty()) emptyList() else barsMap.values.sortedBy { it.timestampSec }
+                }
+                if (sorted.isEmpty()) {
+                    finish(null, wsToClose)
+                    return
+                }
+                val liveP = quoteLastPrice.get() ?: sorted.last().close
+                val prevC = quotePrevClose.get()
+                    ?: quoteChangePct.get()?.let { chg ->
+                        if (abs(chg) < 95.0) liveP / (1.0 + chg / 100.0) else null
+                    }
+                    ?: sorted.first().open
+                val aggregated = if (timeframe.aggregateGroupSize > 1 && resolution != "240") {
+                    YahooFinanceApiService.aggregateBars(sorted, timeframe.aggregateGroupSize)
+                } else {
+                    sorted
+                }
+                val cleanBars = filterBarsForTimeframe(aggregated, timeframe, assetClass)
+                val resolvedEx = (resolvedExchange.get().ifBlank { quoteEx.get().orEmpty() }
+                    .ifBlank { exchange }
+                    .ifBlank { tvTicker.substringBefore(':') }).uppercase()
+                val resolvedName = resolvedDesc.get().ifBlank { quoteDesc.get().orEmpty() }.ifBlank { displaySymbol }
+                finish(
+                    HistoricalChartPayload(
+                        symbol = displaySymbol.trim().uppercase().substringAfter(':'),
+                        regularMarketPrice = liveP,
+                        previousClose = prevC,
+                        companyName = resolvedName,
+                        exchangeName = resolvedEx,
+                        bars = cleanBars,
+                        exchangeTimezoneName = resolvedTimezone.get()
+                    ),
+                    wsToClose
+                )
+            }
+
+            val timeoutJob = launch {
+                delay(timeoutMs)
+                if (!done.get()) {
+                    val hasEnough = synchronized(barsMap) { barsMap.size >= 2 }
+                    if (hasEnough) {
+                        completeFromBars(wsRef.get())
+                    } else {
+                        finish(null, wsRef.get())
                     }
                 }
+            }
 
-                fun completeFromBars(webSocket: WebSocket) {
-                    if (completed || barsMap.isEmpty()) return
-                    val sorted = barsMap.values.sortedBy { it.timestampSec }
-                    val liveP = quoteLastPrice ?: sorted.last().close
-                    val prevC = quotePrevClose
-                        ?: quoteChangePct?.let { chg ->
-                            if (abs(chg) < 95.0) liveP / (1.0 + chg / 100.0) else null
-                        }
-                        ?: sorted.first().open
-                    val aggregated = if (timeframe.aggregateGroupSize > 1 && resolution != "240") {
-                        YahooFinanceApiService.aggregateBars(sorted, timeframe.aggregateGroupSize)
-                    } else {
-                        sorted
-                    }
-                    val cleanBars = filterBarsForTimeframe(aggregated, timeframe)
-                    runCatching { webSocket.close(1000, "done") }
-                    finish(
-                        HistoricalChartPayload(
-                            symbol = displaySymbol.trim().uppercase().substringAfter(':'),
-                            regularMarketPrice = liveP,
-                            previousClose = prevC,
-                            companyName = quoteDesc ?: displaySymbol,
-                            exchangeName = (quoteEx ?: exchange.ifBlank { tvTicker.substringBefore(':') }).uppercase(),
-                            bars = cleanBars
+            val request = Request.Builder()
+                .url(TV_WS_URL)
+                .header("Origin", "https://www.tradingview.com")
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36")
+                .build()
+
+            val ws = client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (done.get()) return
+                    webSocket.send(frameTvMethod("set_auth_token", JSONArray().put("unauthorized_user_token")))
+                    webSocket.send(frameTvMethod("chart_create_session", JSONArray().put(chartSession).put("")))
+                    webSocket.send(frameTvMethod("quote_create_session", JSONArray().put(quoteSession)))
+                    webSocket.send(frameTvMethod("quote_add_symbols", JSONArray().put(quoteSession).put(tvTicker)))
+                    // Use TradingView's standard primary regular trading session (splits adjusted, no extended-hours distortion)
+                    val resolveSpec = "={\"symbol\":\"$tvTicker\",\"adjustment\":\"splits\"}"
+                    webSocket.send(
+                        frameTvMethod(
+                            "resolve_symbol",
+                            JSONArray().put(chartSession).put(currentSymbolRef.get()).put(resolveSpec)
+                        )
+                    )
+                    webSocket.send(
+                        frameTvMethod(
+                            "create_series",
+                            JSONArray()
+                                .put(chartSession)
+                                .put(currentSeriesRef.get())
+                                .put("s1")
+                                .put(currentSymbolRef.get())
+                                .put(resolution)
+                                .put(barCount)
                         )
                     )
                 }
 
-                val request = Request.Builder()
-                    .url(TV_WS_URL)
-                    .header("Origin", "https://www.tradingview.com")
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36")
-                    .build()
-
-                val ws = client.newWebSocket(request, object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        webSocket.send(frameTvMethod("set_auth_token", JSONArray().put("unauthorized_user_token")))
-                        webSocket.send(frameTvMethod("chart_create_session", JSONArray().put(chartSession).put("")))
-                        webSocket.send(frameTvMethod("quote_create_session", JSONArray().put(quoteSession)))
-                        webSocket.send(frameTvMethod("quote_add_symbols", JSONArray().put(quoteSession).put(tvTicker)))
-                        val resolveSpec = "={\"symbol\":\"$tvTicker\",\"adjustment\":\"splits\",\"session\":\"extended\"}"
-                        webSocket.send(
-                            frameTvMethod(
-                                "resolve_symbol",
-                                JSONArray().put(chartSession).put("sds_sym_1").put(resolveSpec)
-                            )
-                        )
-                        webSocket.send(
-                            frameTvMethod(
-                                "create_series",
-                                JSONArray()
-                                    .put(chartSession)
-                                    .put("sds_1")
-                                    .put("s1")
-                                    .put("sds_sym_1")
-                                    .put(resolution)
-                                    .put(barCount)
-                            )
-                        )
-                    }
-
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        if (completed) return
-                        for (packet in parseTvPackets(text)) {
-                            if (packet.startsWith("~h~")) {
-                                webSocket.send(frameRawTvPacket(packet))
-                                continue
-                            }
-                            if (!packet.startsWith("{")) continue
-                            val json = try {
-                                JSONObject(packet)
-                            } catch (_: Exception) {
-                                continue
-                            }
-                            val m = json.optString("m")
-                            val p = json.optJSONArray("p") ?: continue
-                            when (m) {
-                                "qsd" -> {
-                                    val data = p.optJSONObject(1) ?: continue
-                                    val v = data.optJSONObject("v") ?: continue
-                                    v.optDouble("lp").takeIf { it.isFinite() && it > 0.0 }?.let { quoteLastPrice = it }
-                                    v.optDouble("prev_close_price").takeIf { it.isFinite() && it > 0.0 }?.let { quotePrevClose = it }
-                                    v.optDouble("chp").takeIf { it.isFinite() }?.let { quoteChangePct = it }
-                                    v.optString("description").takeIf { it.isNotBlank() }?.let { quoteDesc = it }
-                                    v.optString("exchange").takeIf { it.isNotBlank() }?.let { quoteEx = it }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (done.get()) return
+                    for (packet in parseTvPackets(text)) {
+                        if (packet.startsWith("~h~")) {
+                            webSocket.send(frameRawTvPacket(packet))
+                            continue
+                        }
+                        if (!packet.startsWith("{")) continue
+                        val json = try {
+                            JSONObject(packet)
+                        } catch (_: Exception) {
+                            continue
+                        }
+                        val m = json.optString("m")
+                        val p = json.optJSONArray("p") ?: continue
+                        when (m) {
+                            "symbol_resolved" -> {
+                                val meta = p.optJSONObject(2) ?: continue
+                                meta.optString("timezone").takeIf { it.isNotBlank() }?.let { tz ->
+                                    resolvedTimezone.set(if (tz.equals("Etc/UTC", ignoreCase = true)) "UTC" else tz)
                                 }
-                                "timescale_update" -> {
-                                    val obj = p.optJSONObject(1) ?: continue
-                                    val series = obj.optJSONObject("sds_1") ?: continue
-                                    val sArr = series.optJSONArray("s") ?: continue
+                                meta.optString("exchange").takeIf { it.isNotBlank() }?.let { resolvedExchange.set(it) }
+                                meta.optString("description").takeIf { it.isNotBlank() }?.let { resolvedDesc.set(it) }
+                            }
+                            "qsd" -> {
+                                val data = p.optJSONObject(1) ?: continue
+                                val v = data.optJSONObject("v") ?: continue
+                                v.optDouble("lp").takeIf { it.isFinite() && it > 0.0 }?.let { quoteLastPrice.set(it) }
+                                v.optDouble("prev_close_price").takeIf { it.isFinite() && it > 0.0 }?.let { quotePrevClose.set(it) }
+                                v.optDouble("chp").takeIf { it.isFinite() }?.let { quoteChangePct.set(it) }
+                                v.optString("description").takeIf { it.isNotBlank() }?.let { quoteDesc.set(it) }
+                                v.optString("exchange").takeIf { it.isNotBlank() }?.let { quoteEx.set(it) }
+                            }
+                            "timescale_update", "du" -> {
+                                val obj = p.optJSONObject(1) ?: continue
+                                val series = obj.optJSONObject(currentSeriesRef.get())
+                                    ?: obj.optJSONObject("sds_1")
+                                    ?: continue
+                                val sArr = series.optJSONArray("s") ?: continue
+                                synchronized(barsMap) {
                                     extractTvBarsInto(sArr, barsMap)
-                                    val readyThreshold = (barCount * 0.85).toInt().coerceAtLeast(10)
-                                    if (barsMap.size >= readyThreshold) {
-                                        completeFromBars(webSocket)
-                                    }
                                 }
-                                "series_completed" -> {
-                                    if (barsMap.size >= 2) {
-                                        completeFromBars(webSocket)
-                                    }
+                            }
+                            "series_completed" -> {
+                                timeoutJob.cancel()
+                                val hasAny = synchronized(barsMap) { barsMap.isNotEmpty() }
+                                if (hasAny) {
+                                    completeFromBars(webSocket)
+                                } else {
+                                    finish(null, webSocket)
                                 }
-                                "symbol_error", "series_error" -> {
-                                    webSocket.close(1000, "err")
-                                    finish(null)
+                            }
+                            "symbol_error", "series_error" -> {
+                                if (retriedPlainSpec.compareAndSet(false, true)) {
+                                    val nextSymRef = "sds_sym_2"
+                                    val nextSeriesRef = "sds_2"
+                                    currentSymbolRef.set(nextSymRef)
+                                    currentSeriesRef.set(nextSeriesRef)
+                                    webSocket.send(
+                                        frameTvMethod(
+                                            "resolve_symbol",
+                                            JSONArray().put(chartSession).put(nextSymRef).put(tvTicker)
+                                        )
+                                    )
+                                    webSocket.send(
+                                        frameTvMethod(
+                                            "create_series",
+                                            JSONArray()
+                                                .put(chartSession)
+                                                .put(nextSeriesRef)
+                                                .put("s2")
+                                                .put(nextSymRef)
+                                                .put(resolution)
+                                                .put(barCount)
+                                        )
+                                    )
+                                } else {
+                                    timeoutJob.cancel()
+                                    val hasFallbackBars = synchronized(barsMap) { barsMap.size >= 2 }
+                                    if (hasFallbackBars) {
+                                        completeFromBars(webSocket)
+                                    } else {
+                                        finish(null, webSocket)
+                                    }
                                 }
                             }
                         }
                     }
-
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        Log.d(TAG, "TV historical WS failure ($tvTicker): ${t.message}")
-                        if (barsMap.size >= 5) {
-                            completeFromBars(webSocket)
-                        } else {
-                            finish(null)
-                        }
-                    }
-
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (barsMap.size >= 2) {
-                            completeFromBars(webSocket)
-                        } else {
-                            finish(null)
-                        }
-                    }
-                })
-
-                cont.invokeOnCancellation {
-                    ws.cancel()
                 }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    Log.d(TAG, "TV historical WS failure ($tvTicker): ${t.message}")
+                    timeoutJob.cancel()
+                    val hasEnough = synchronized(barsMap) { barsMap.size >= 2 }
+                    if (hasEnough) completeFromBars(webSocket) else finish(null, webSocket)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    timeoutJob.cancel()
+                    val hasEnough = synchronized(barsMap) { barsMap.size >= 2 }
+                    if (hasEnough) completeFromBars(webSocket) else finish(null, webSocket)
+                }
+            })
+            wsRef.set(ws)
+
+            cont.invokeOnCancellation {
+                timeoutJob.cancel()
+                ws.cancel()
             }
         }
+        result
     }
 
     fun observeRealtimeTicks(
@@ -324,7 +450,7 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
             val csId = "cs_$suffix"
             val qsId = "qs_$suffix"
             val tvRes = tvResolution(timeframe)
-            val useExtendedSpecFirst = assetClass == AssetClass.STOCKS
+            val useSplitSpecFirst = assetClass == AssetClass.STOCKS || assetClass == AssetClass.INDICES
 
             val req = Request.Builder()
                 .url(TV_WS_URL)
@@ -351,8 +477,8 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
                     webSocket.send(frameTvMethod("quote_create_session", JSONArray().put(qsId)))
                     webSocket.send(frameTvMethod("quote_add_symbols", JSONArray().put(qsId).put(resolvedTvTicker)))
                     webSocket.send(frameTvMethod("chart_create_session", JSONArray().put(csId).put("")))
-                    val resolveSpec = if (useExtendedSpecFirst) {
-                        "={\"symbol\":\"$resolvedTvTicker\",\"adjustment\":\"splits\",\"session\":\"extended\"}"
+                    val resolveSpec = if (useSplitSpecFirst) {
+                        "={\"symbol\":\"$resolvedTvTicker\",\"adjustment\":\"splits\"}"
                     } else {
                         resolvedTvTicker
                     }
@@ -443,7 +569,7 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
                                 )
                             }
                             "symbol_error", "series_error" -> {
-                                if (!retriedPlainSymbol && useExtendedSpecFirst) {
+                                if (!retriedPlainSymbol && useSplitSpecFirst) {
                                     retriedPlainSymbol = true
                                     currentSymbolRef = "sds_sym_2"
                                     currentSeriesRef = "sds_2"
@@ -686,31 +812,76 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
         fun bucketSecondsFor(tf: ChartTimeframe): Long = candleDurationSeconds(tf)
 
         fun requestedBarCount(tf: ChartTimeframe): Int = when (tf) {
-            ChartTimeframe.MIN1 -> 360
-            ChartTimeframe.MIN5 -> 360
+            ChartTimeframe.MIN1 -> 450
+            ChartTimeframe.MIN5 -> 480
             ChartTimeframe.MIN15 -> 480
-            ChartTimeframe.MIN30 -> 360
-            ChartTimeframe.H1 -> 480
-            ChartTimeframe.H4 -> 420
-            ChartTimeframe.D1 -> 288
+            ChartTimeframe.MIN30 -> 500
+            ChartTimeframe.H1 -> 744
+            ChartTimeframe.H4 -> 560
+            ChartTimeframe.D1 -> 320
             ChartTimeframe.W1 -> 336
-            ChartTimeframe.M1 -> 32
-            ChartTimeframe.M3 -> 95
-            ChartTimeframe.M6 -> 190
-            ChartTimeframe.YTD -> 375
-            ChartTimeframe.Y1 -> 370
-            ChartTimeframe.Y5 -> 265
-            ChartTimeframe.MAX -> 360
+            ChartTimeframe.M1 -> 45
+            ChartTimeframe.M3 -> 105
+            ChartTimeframe.M6 -> 200
+            ChartTimeframe.YTD -> 380
+            ChartTimeframe.Y1 -> 380
+            ChartTimeframe.Y5 -> 270
+            ChartTimeframe.MAX -> 480
         }
 
-        fun filterBarsForTimeframe(bars: List<OhlcvBar>, timeframe: ChartTimeframe): List<OhlcvBar> {
+        private fun sliceTradingSessionsOrWindow(
+            bars: List<OhlcvBar>,
+            targetSessions: Int,
+            continuousWindowSec: Long,
+            assetClass: AssetClass?
+        ): List<OhlcvBar> {
+            if (bars.size <= 1) return bars
+            val lastTs = bars.last().timestampSec
+            val isContinuousAsset = assetClass == AssetClass.CRYPTO || assetClass == AssetClass.FOREX ||
+                assetClass == AssetClass.COMMODITIES || assetClass == AssetClass.FUTURES
+
+            // Count >=4h breaks between trading sessions in recent history
+            val recentThreshold = lastTs - 14L * 86_400L
+            var recentSessionBreaks = 0
+            for (i in bars.lastIndex downTo 1) {
+                if (bars[i].timestampSec < recentThreshold) break
+                if ((bars[i].timestampSec - bars[i - 1].timestampSec) >= 14_400L) {
+                    recentSessionBreaks++
+                }
+            }
+
+            if (!isContinuousAsset && recentSessionBreaks >= 2) {
+                var breaksFound = 0
+                for (i in bars.lastIndex downTo 1) {
+                    if ((bars[i].timestampSec - bars[i - 1].timestampSec) >= 14_400L) {
+                        breaksFound++
+                        if (breaksFound >= targetSessions) {
+                            return bars.subList(i, bars.size)
+                        }
+                    }
+                }
+            }
+            return bars.filter { it.timestampSec >= lastTs - continuousWindowSec }.ifEmpty { bars }
+        }
+
+        fun filterBarsForTimeframe(
+            bars: List<OhlcvBar>,
+            timeframe: ChartTimeframe,
+            assetClass: AssetClass? = null
+        ): List<OhlcvBar> {
             if (bars.size <= 1) return bars
             val lastTs = bars.last().timestampSec
             return when (timeframe) {
                 ChartTimeframe.MIN1, ChartTimeframe.D1 ->
                     YahooFinanceApiService.sliceLatestTradingSession(bars, timeframe)
+                ChartTimeframe.MIN5, ChartTimeframe.MIN15 ->
+                    sliceTradingSessionsOrWindow(bars, targetSessions = 5, continuousWindowSec = 5L * 86_400L, assetClass = assetClass)
+                ChartTimeframe.MIN30, ChartTimeframe.H1 ->
+                    bars.filter { it.timestampSec >= lastTs - 31L * 86_400L }.takeIf { it.size >= 5 } ?: bars
+                ChartTimeframe.H4 ->
+                    bars.filter { it.timestampSec >= lastTs - 92L * 86_400L }.takeIf { it.size >= 5 } ?: bars
                 ChartTimeframe.W1 ->
-                    bars.filter { it.timestampSec >= lastTs - 7L * 86_400L }.ifEmpty { bars }
+                    sliceTradingSessionsOrWindow(bars, targetSessions = 5, continuousWindowSec = 7L * 86_400L, assetClass = assetClass)
                 ChartTimeframe.M1 ->
                     bars.filter { it.timestampSec >= lastTs - 31L * 86_400L }.takeIf { it.size >= 5 } ?: bars
                 ChartTimeframe.M3 ->
@@ -727,14 +898,13 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
                         set(Calendar.DAY_OF_MONTH, 1)
                     }
                     val jan1Sec = cal.timeInMillis / 1000L
-                    val ytd = bars.filter { it.timestampSec >= jan1Sec }
-                    if (ytd.size >= 2) ytd else bars.takeLast(22)
+                    bars.filter { it.timestampSec >= jan1Sec }.takeIf { it.isNotEmpty() } ?: bars.takeLast(5)
                 }
                 ChartTimeframe.Y1 ->
                     bars.filter { it.timestampSec >= lastTs - 366L * 86_400L }.takeIf { it.size >= 5 } ?: bars
                 ChartTimeframe.Y5 ->
                     bars.filter { it.timestampSec >= lastTs - 5L * 366L * 86_400L }.takeIf { it.size >= 5 } ?: bars
-                else -> bars
+                ChartTimeframe.MAX -> bars
             }
         }
 
@@ -801,7 +971,7 @@ class RealtimeMarketStreamService(private val client: OkHttpClient) {
             val alignedBucket = (tickSec / bucketSec) * bucketSec
             val maxIntraSessionGap = maxOf(bucketSec * 8L, 1_800L)
             val tickAssetClass = detectAssetClass(tick.symbol, tick.exchange)
-            val marketActiveForQuoteRollover = isExtendedHoursOrOpen(tick.exchange, tick.symbol, tickAssetClass, tick.timestampMs)
+            val marketActiveForQuoteRollover = isExchangeMarketOpen(tick.exchange, tick.symbol, tickAssetClass, tick.timestampMs)
             val quoteMoved = abs(price - last.close) > 1e-12 || (tick.volume != null && tick.volume > last.volume)
             if (timeframe.isIntraday &&
                 marketActiveForQuoteRollover &&

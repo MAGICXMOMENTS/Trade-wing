@@ -154,6 +154,14 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
                 if (timeframe.aggregateGroupSize > 1) {
                     payload = payload.copy(bars = aggregateBars(payload.bars, timeframe.aggregateGroupSize))
                 }
+                val assetClass = com.example.data.model.detectAssetClass(payload.symbol, payload.exchangeName)
+                payload = payload.copy(
+                    bars = RealtimeMarketStreamService.filterBarsForTimeframe(
+                        bars = payload.bars,
+                        timeframe = timeframe,
+                        assetClass = assetClass
+                    )
+                )
                 return@withContext payload
             } catch (e: Exception) {
                 lastError = e
@@ -183,7 +191,7 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
         val range = rangeOverride ?: timeframe.yahooRange
         val interval = intervalOverride ?: timeframe.yahooInterval
         val cacheBust = if (timeframe.isIntraday) "&_=${System.currentTimeMillis() / 1000L}" else ""
-        val url = "https://query1.finance.yahoo.com/v8/finance/chart/$encoded?range=$range&interval=$interval&includePrePost=true$cacheBust"
+        val url = "https://query1.finance.yahoo.com/v8/finance/chart/$encoded?range=$range&interval=$interval&includePrePost=false$cacheBust"
 
         val request = Request.Builder()
             .url(url)

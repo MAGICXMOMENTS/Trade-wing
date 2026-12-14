@@ -748,24 +748,36 @@ class QuantEngineUnitTest {
         assertEquals(102.0, patchedSame.last().close, 1e-6)
         assertEquals(102.0, patchedSame.last().high, 1e-6)
 
-        // Quote-only rollover even 4 buckets later (catching up lagging REST bar) opens new candle
+        // Quote-only rollover during regular US market hours (14:15 EST = 19:15 UTC) catches up 4 buckets cleanly
+        val usRegularOpenBars = listOf(
+            OhlcvBar(timestampSec = 1_699_989_300L, open = 100.0, high = 102.0, low = 99.5, close = 102.0, volume = 500L)
+        )
         val catchupTick = com.example.data.model.RealtimeTickUpdate(
             symbol = "NVDA",
             exchange = "NASDAQ",
             tvTicker = "NASDAQ:NVDA",
             price = 103.5,
             bar = null,
-            timestampMs = (1_700_000_100L + 1_205L) * 1000L
+            timestampMs = (1_699_989_300L + 1_205L) * 1000L
         )
         val (patchedCatchup, openedCatchup) = com.example.data.remote.RealtimeMarketStreamService.patchBarsWithRealtimeTick(
-            bars = patchedSame,
+            bars = usRegularOpenBars,
             tick = catchupTick,
             timeframe = min5
         )
         assertTrue(openedCatchup)
         assertEquals(2, patchedCatchup.size)
-        assertEquals(1_700_000_100L + 1_200L, patchedCatchup.last().timestampSec)
+        assertEquals(1_699_989_300L + 1_200L, patchedCatchup.last().timestampSec)
         assertEquals(103.5, patchedCatchup.last().close, 1e-6)
+
+        // After-hours quote-only tick (17:35 EST) does NOT fabricate fake regular-session candles
+        val afterHoursTick = catchupTick.copy(timestampMs = (1_700_000_100L + 1_205L) * 1000L)
+        val (_, openedAfterHours) = com.example.data.remote.RealtimeMarketStreamService.patchBarsWithRealtimeTick(
+            bars = patchedSame,
+            tick = afterHoursTick,
+            timeframe = min5
+        )
+        assertFalse(openedAfterHours)
     }
 
     @Test
@@ -1457,5 +1469,112 @@ class QuantEngineUnitTest {
         for (i in 1 until rl.backtestTimestampsSec.size) {
             assertTrue(rl.backtestTimestampsSec[i] > rl.backtestTimestampsSec[i - 1])
         }
+    }
+
+    @Test
+    fun tradingViewTimeframes_enforceExactBarCountsSessionWindowsAndPacketFraming() {
+        val svc = com.example.data.remote.RealtimeMarketStreamService
+
+        // 1. Requested bar counts cover complete TradingView sessions for all 15 timeframes
+        assertTrue(svc.requestedBarCount(com.example.data.model.ChartTimeframe.MIN1) >= 390)
+        assertTrue(svc.requestedBarCount(com.example.data.model.ChartTimeframe.MIN5) >= 390)
+        assertTrue(svc.requestedBarCount(com.example.data.model.ChartTimeframe.MIN15) >= 480)
+        assertTrue(svc.requestedBarCount(com.example.data.model.ChartTimeframe.H1) >= 720)
+        assertTrue(svc.requestedBarCount(com.example.data.model.ChartTimeframe.H4) >= 540)
+        assertTrue(svc.requestedBarCount(com.example.data.model.ChartTimeframe.D1) >= 288)
+        assertTrue(svc.requestedBarCount(com.example.data.model.ChartTimeframe.MAX) >= 480)
+
+        // 2. Equities session slicing: build 10 US trading sessions (each 09:30..16:00 ET, 15m bars = 26 bars/day -> 260 bars total)
+        val usCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("America/New_York")).apply {
+            set(2026, java.util.Calendar.DECEMBER, 1, 9, 30, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val eq15mBars = mutableListOf<OhlcvBar>()
+        var sessionsAdded = 0
+        while (sessionsAdded < 10) {
+            val dow = usCal.get(java.util.Calendar.DAY_OF_WEEK)
+            if (dow != java.util.Calendar.SATURDAY && dow != java.util.Calendar.SUNDAY) {
+                val dayStartSec = usCal.timeInMillis / 1000L
+                for (b in 0 until 26) {
+                    eq15mBars.add(
+                        OhlcvBar(
+                            timestampSec = dayStartSec + b * 900L,
+                            open = 220.0 + b * 0.1,
+                            high = 221.0 + b * 0.1,
+                            low = 219.5 + b * 0.1,
+                            close = 220.2 + b * 0.1,
+                            volume = 100_000L
+                        )
+                    )
+                }
+                sessionsAdded++
+            }
+            usCal.add(java.util.Calendar.DAY_OF_MONTH, 1)
+        }
+        // MIN15 on equities slices to exact 5 sessions = 130 bars (not 10 sessions / 260 bars)
+        val filteredMin15Eq = svc.filterBarsForTimeframe(
+            eq15mBars,
+            com.example.data.model.ChartTimeframe.MIN15,
+            com.example.data.model.AssetClass.STOCKS
+        )
+        assertEquals(130, filteredMin15Eq.size)
+
+        // MIN1 / D1 slices strictly to 1 latest trading session (26 bars from last session)
+        val filteredD1Eq = svc.filterBarsForTimeframe(
+            eq15mBars,
+            com.example.data.model.ChartTimeframe.D1,
+            com.example.data.model.AssetClass.STOCKS
+        )
+        assertEquals(26, filteredD1Eq.size)
+
+        // H4 over 200 days (2 bars/day = 400 bars) slices strictly to 3 months (~92 days)
+        val h4Bars = (0 until 400).map { i ->
+            val dayOffset = i / 2L
+            val intradayOffset = (i % 2L) * 14_400L
+            OhlcvBar(
+                timestampSec = 1_750_000_000L + dayOffset * 86_400L + intradayOffset,
+                open = 100.0,
+                high = 101.0,
+                low = 99.0,
+                close = 100.5,
+                volume = 50_000L
+            )
+        }
+        val filteredH4 = svc.filterBarsForTimeframe(
+            h4Bars,
+            com.example.data.model.ChartTimeframe.H4,
+            com.example.data.model.AssetClass.STOCKS
+        )
+        val h4SpanDays = (filteredH4.last().timestampSec - filteredH4.first().timestampSec) / 86_400L
+        assertTrue("Expected H4 span <= 92 days, got $h4SpanDays", h4SpanDays in 85..92)
+
+        // 24h Crypto H1 (1,200 hourly bars = 50 days) slices cleanly to 31 days (745 bars)
+        val crypto1h = (0 until 1_200).map { i ->
+            OhlcvBar(
+                timestampSec = 1_750_000_000L + i * 3_600L,
+                open = 90_000.0,
+                high = 90_200.0,
+                low = 89_800.0,
+                close = 90_100.0,
+                volume = 250L
+            )
+        }
+        val filteredCryptoH1 = svc.filterBarsForTimeframe(
+            crypto1h,
+            com.example.data.model.ChartTimeframe.H1,
+            com.example.data.model.AssetClass.CRYPTO
+        )
+        assertEquals(745, filteredCryptoH1.size)
+
+        // 3. Canonical TV tickers & packet framing
+        assertEquals("SP:SPX", com.example.data.model.toCanonicalTvTicker("^GSPC"))
+        assertEquals("NSE:NIFTY", com.example.data.model.toCanonicalTvTicker("^NSEI"))
+        assertEquals("TVC:VIX", com.example.data.model.toCanonicalTvTicker("^VIX"))
+
+        val p1 = "{\"m\":\"symbol_resolved\",\"p\":[\"cs_1\",\"sds_sym_1\",{\"timezone\":\"America/New_York\"}]}"
+        val p2 = "~h~42"
+        val framed = svc.frameRawTvPacket(p1) + svc.frameRawTvPacket(p2)
+        val parsed = svc.parseTvPackets(framed)
+        assertEquals(listOf(p1, p2), parsed)
     }
 }

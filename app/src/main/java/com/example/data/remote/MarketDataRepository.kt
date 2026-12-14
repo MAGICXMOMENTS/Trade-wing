@@ -244,53 +244,73 @@ class MarketDataRepository {
         return tradingViewApi.searchSymbols(query, assetFilter)
     }
 
+    private suspend fun resolveCanonicalTvTickerForChart(
+        symbol: String,
+        exchange: String,
+        assetClass: AssetClass
+    ): String {
+        val direct = toCanonicalTvTicker(symbol, exchange, assetClass)
+        if (direct.contains(':')) return direct
+
+        val cached = findMatchingQuote(quoteCache, symbol, exchange)
+        if (cached != null) {
+            val cachedTv = cached.tvTicker.ifBlank { toCanonicalTvTicker(cached.symbol, cached.exchange, cached.assetClass) }
+            if (cachedTv.contains(':')) return cachedTv
+        }
+
+        val bare = normalizeBaseTicker(symbol)
+        val fetched = runCatching {
+            val pref = if (exchange.isNotBlank()) mapOf(bare to exchange.trim().uppercase()) else emptyMap()
+            tradingViewApi.fetchQuotes(listOf(bare), pref)
+        }.getOrDefault(emptyList())
+        val match = fetched.firstOrNull { symbolsMatchLoose(it.symbol, it.exchange, symbol, exchange) }
+            ?: fetched.firstOrNull()
+        if (match != null) {
+            val resolvedTv = match.tvTicker.ifBlank {
+                toCanonicalTvTicker(match.symbol, match.exchange, match.assetClass)
+            }
+            quoteCache[match.symbol.uppercase()] = match
+            quoteCache[bare] = match
+            if (match.exchange.isNotBlank()) {
+                quoteCache["${bare}_${match.exchange.uppercase()}"] = match
+            }
+            if (resolvedTv.contains(':')) return resolvedTv
+        }
+        return direct
+    }
+
     private suspend fun fetchBestChartPayload(
         symbol: String,
         exchange: String,
         timeframe: ChartTimeframe
-    ): HistoricalChartPayload = coroutineScope {
+    ): HistoricalChartPayload {
         val assetClass = detectAssetClass(symbol, exchange)
-        val canonicalTv = toCanonicalTvTicker(symbol, exchange, assetClass)
+        val canonicalTv = resolveCanonicalTvTickerForChart(symbol, exchange, assetClass)
+        val resolvedExchange = exchange.ifBlank {
+            if (canonicalTv.contains(':')) canonicalTv.substringBefore(':') else ""
+        }
+
+        val tvPayload = runCatching {
+            realtimeStream.fetchTradingViewHistorical(
+                tvTicker = canonicalTv,
+                displaySymbol = symbol,
+                exchange = resolvedExchange,
+                timeframe = timeframe,
+                timeoutMs = 4_200L
+            )
+        }.getOrNull()?.takeIf { it.bars.isNotEmpty() }
+
+        if (tvPayload != null) {
+            return tvPayload
+        }
 
         if (assetClass == AssetClass.CRYPTO) {
-            val binanceDef = async { runCatching { realtimeStream.fetchBinanceHistorical(symbol, exchange, timeframe) }.getOrNull() }
-            val yahooDef = async { runCatching { yahooApi.fetchHistoricalChart(symbol, exchange, timeframe) }.getOrNull() }
-            binanceDef.await()?.let {
-                yahooDef.cancel()
-                return@coroutineScope it
-            }
-            realtimeStream.fetchTradingViewHistorical(canonicalTv, symbol, exchange, timeframe, timeoutMs = 1_600L)
-                ?.let {
-                    yahooDef.cancel()
-                    return@coroutineScope it
-                }
-            return@coroutineScope yahooDef.await() ?: yahooApi.fetchHistoricalChart(symbol, exchange, timeframe)
+            runCatching {
+                realtimeStream.fetchBinanceHistorical(symbol, resolvedExchange, timeframe)
+            }.getOrNull()?.takeIf { it.bars.isNotEmpty() }?.let { return it }
         }
 
-        if (assetClass == AssetClass.FUTURES || assetClass == AssetClass.COMMODITIES || assetClass == AssetClass.FOREX) {
-            // Hedge TV WS (native continuous futures/FX) concurrently against ~150ms Yahoo REST so cold futures never block 3.4s
-            val tvDef = async {
-                runCatching {
-                    realtimeStream.fetchTradingViewHistorical(canonicalTv, symbol, exchange, timeframe, timeoutMs = 1_350L)
-                }.getOrNull()
-            }
-            val yahooDef = async {
-                runCatching { yahooApi.fetchHistoricalChart(symbol, exchange, timeframe) }.getOrNull()
-            }
-            tvDef.await()?.let {
-                yahooDef.cancel()
-                return@coroutineScope it
-            }
-            return@coroutineScope yahooDef.await() ?: yahooApi.fetchHistoricalChart(symbol, exchange, timeframe)
-        }
-
-        // Equities & Indices: Yahoo Finance REST is ~150ms, fall back to bounded TV WebSocket if unavailable
-        try {
-            yahooApi.fetchHistoricalChart(symbol, exchange, timeframe)
-        } catch (yahooErr: Exception) {
-            realtimeStream.fetchTradingViewHistorical(canonicalTv, symbol, exchange, timeframe, timeoutMs = 2_000L)
-                ?: throw yahooErr
-        }
+        return yahooApi.fetchHistoricalChart(symbol, resolvedExchange, timeframe)
     }
 
     suspend fun loadStockIntelligence(
@@ -335,14 +355,14 @@ class MarketDataRepository {
 
         coroutineScope {
             val chartDef = async {
-                cachedChart ?: fetchBestChartPayload(cleanSymbol, parsedEx, timeframe).also {
+                cachedChart ?: fetchBestChartPayload(cleanSymbol, effectiveExKey, timeframe).also {
                     chartCache[cacheKey] = now to it
                 }
             }
             val auxDef = if (timeframe.isIntraday && cachedAux == null) {
                 async {
                     runCatching {
-                        fetchBestChartPayload(cleanSymbol, parsedEx, ChartTimeframe.Y1).also {
+                        fetchBestChartPayload(cleanSymbol, effectiveExKey, ChartTimeframe.Y1).also {
                             chartCache[dailyKey] = now to it
                         }
                     }.getOrNull()
@@ -782,7 +802,7 @@ class MarketDataRepository {
         coroutineScope {
             targets.take(8).map { (sym, ex) ->
                 async {
-                    withTimeoutOrNull(3_200L) {
+                    withTimeoutOrNull(4_800L) {
                         try {
                             val bare = normalizeBaseTicker(sym)
                             val quote = findMatchingQuote(quotesBySym, sym, ex)

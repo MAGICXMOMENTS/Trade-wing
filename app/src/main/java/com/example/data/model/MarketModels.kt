@@ -388,13 +388,16 @@ fun toCanonicalTvTicker(
         clean == "NG1!" -> "NYMEX:NG1!"
         clean == "ZB1!" -> "CBOT:ZB1!"
         clean == "ZC1!" || clean == "ZW1!" || clean == "ZS1!" -> "CBOT:$clean"
-        clean == "SPX" -> "SP:SPX"
-        clean == "NDX" -> "NASDAQ:NDX"
-        clean == "DJI" -> "DJ:DJI"
-        clean == "VIX" -> "TVC:VIX"
-        clean == "DXY" -> "TVC:DXY"
-        clean == "NIFTY" || clean == "BANKNIFTY" -> "NSE:$clean"
-        clean == "SENSEX" -> "BSE:SENSEX"
+        clean == "SPX" || clean == "^GSPC" -> "SP:SPX"
+        clean == "NDX" || clean == "^NDX" -> "NASDAQ:NDX"
+        clean == "IXIC" || clean == "^IXIC" -> "NASDAQ:IXIC"
+        clean == "DJI" || clean == "^DJI" -> "DJ:DJI"
+        clean == "VIX" || clean == "^VIX" -> "TVC:VIX"
+        clean == "DXY" || clean == "DX-Y.NYB" -> "TVC:DXY"
+        clean == "NIFTY" || clean == "NIFTY50" || clean == "^NSEI" -> "NSE:NIFTY"
+        clean == "BANKNIFTY" || clean == "^NSEBANK" -> "NSE:BANKNIFTY"
+        clean == "INDIAVIX" || clean == "^INDIAVIX" -> "NSE:INDIAVIX"
+        clean == "SENSEX" || clean == "^BSESN" -> "BSE:SENSEX"
         resolvedClass == AssetClass.CRYPTO -> {
             val pair = when {
                 clean.endsWith("USDT") || clean.endsWith("USDC") || clean.endsWith("BUSD") -> clean
@@ -665,7 +668,10 @@ fun resolveMarketTimeZoneId(
 ): String {
     val explicitTz = exchangeTimezoneName.trim()
     if (explicitTz.isNotBlank()) {
-        if (explicitTz.equals("UTC", ignoreCase = true) || explicitTz.equals("GMT", ignoreCase = true)) {
+        if (explicitTz.equals("UTC", ignoreCase = true) ||
+            explicitTz.equals("GMT", ignoreCase = true) ||
+            explicitTz.equals("Etc/UTC", ignoreCase = true)
+        ) {
             return "UTC"
         }
         val parsed = TimeZone.getTimeZone(explicitTz)
