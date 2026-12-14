@@ -55,6 +55,7 @@ import com.example.data.model.TechnicalAnalysisResult
 import com.example.data.model.computePositionShares
 import com.example.data.model.formatAssetNumber
 import com.example.data.model.formatPositionShares
+import com.example.data.model.formatSignalTimestamp
 import com.example.quant.StrongPredictionResult
 import com.example.ui.theme.AiCyan
 import com.example.ui.theme.AiCyanDim
@@ -73,8 +74,6 @@ import com.example.ui.theme.TerminalSurfaceElevated
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VwapViolet
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -751,11 +750,11 @@ fun FullScreenSignalsAndPatternsPanel(
     isIntraday: Boolean,
     selectedBarIndex: Int?,
     exchange: String = "",
+    exchangeTimezoneName: String = "",
     onJumpToMarkerBar: (Int) -> Unit
 ) {
     val markers = remember(technicals.tradeMarkers) { technicals.tradeMarkers.takeLast(8).reversed() }
     val structure = technicals.structureAnalysis
-    val dateFmt = remember(isIntraday) { SimpleDateFormat(if (isIntraday) "MMM d HH:mm" else "MMM d", Locale.US) }
 
     Column(
         modifier = Modifier
@@ -800,8 +799,15 @@ fun FullScreenSignalsAndPatternsPanel(
                             color = color,
                             fontWeight = FontWeight.Bold
                         )
+                        val formattedDate = formatSignalTimestamp(
+                            timestampSec = m.timestampSec,
+                            isIntraday = isIntraday,
+                            exchange = exchange,
+                            symbol = technicals.symbol,
+                            exchangeTimezoneName = exchangeTimezoneName
+                        )
                         Text(
-                            text = "${dateFmt.format(Date(m.timestampSec * 1000L))} • Score ${m.score}/100" +
+                            text = "$formattedDate • Score ${m.score}/100" +
                                 (m.stopLossPrice?.let { " • SL $currencySymbol${formatAssetNumber(it, exchange = exchange, symbol = technicals.symbol)}" }.orEmpty()) +
                                 (m.targetPrice?.let { " • TP $currencySymbol${formatAssetNumber(it, exchange = exchange, symbol = technicals.symbol)}" }.orEmpty()),
                             style = MaterialTheme.typography.labelSmall,

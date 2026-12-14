@@ -1075,6 +1075,7 @@ fun FullScreenTradingViewTerminal(
                                     showLevelStrip = !isCompactHeight,
                                     marketSessionStartSec = q.marketSessionStartSec,
                                     marketSessionEndSec = q.marketSessionEndSec,
+                                    exchangeTimezoneName = q.exchangeTimezoneName,
                                     modifier = if (canStretchWide) {
                                         Modifier
                                             .fillMaxWidth()
@@ -1088,10 +1089,13 @@ fun FullScreenTradingViewTerminal(
                                     OscillatorSubChart(
                                         technicals = tech,
                                         oscillatorType = selectedOscillator,
-                                        hasForecastGap = true,
+                                        hasForecastGap = predictedUp != null,
                                         visibleStartIndex = chartVisibleStart,
                                         visibleCount = chartVisibleCount,
                                         selectedIndex = selectedChartBarIdx,
+                                        compactTerminalMode = true,
+                                        exchange = q.exchange,
+                                        symbol = q.symbol,
                                         paneHeight = oscHeightWide
                                     )
                                 }
@@ -1216,6 +1220,7 @@ fun FullScreenTradingViewTerminal(
                                 fillAvailableHeight = canStretchPortrait,
                                 marketSessionStartSec = q.marketSessionStartSec,
                                 marketSessionEndSec = q.marketSessionEndSec,
+                                exchangeTimezoneName = q.exchangeTimezoneName,
                                 modifier = if (canStretchPortrait) {
                                     Modifier
                                         .fillMaxWidth()
@@ -1229,10 +1234,13 @@ fun FullScreenTradingViewTerminal(
                                 OscillatorSubChart(
                                     technicals = tech,
                                     oscillatorType = selectedOscillator,
-                                    hasForecastGap = true,
+                                    hasForecastGap = predictedUp != null,
                                     visibleStartIndex = chartVisibleStart,
                                     visibleCount = chartVisibleCount,
                                     selectedIndex = selectedChartBarIdx,
+                                    compactTerminalMode = true,
+                                    exchange = q.exchange,
+                                    symbol = q.symbol,
                                     paneHeight = oscHeightPortrait
                                 )
                             }
@@ -1316,17 +1324,21 @@ fun FullScreenTradingViewTerminal(
                                 onDrawingHintChange = { drawingHint = it },
                                 compactTerminalMode = true,
                                 marketSessionStartSec = q.marketSessionStartSec,
-                                marketSessionEndSec = q.marketSessionEndSec
+                                marketSessionEndSec = q.marketSessionEndSec,
+                                exchangeTimezoneName = q.exchangeTimezoneName
                             )
 
                             if (showOscillatorPane) {
                                 OscillatorSubChart(
                                     technicals = tech,
                                     oscillatorType = selectedOscillator,
-                                    hasForecastGap = true,
+                                    hasForecastGap = predictedUp != null,
                                     visibleStartIndex = chartVisibleStart,
                                     visibleCount = chartVisibleCount,
                                     selectedIndex = selectedChartBarIdx,
+                                    compactTerminalMode = true,
+                                    exchange = q.exchange,
+                                    symbol = q.symbol,
                                     paneHeight = 76.dp
                                 )
                             }
@@ -1489,6 +1501,7 @@ private fun ProDockTabContent(
                 isIntraday = bundle.timeframe.isIntraday,
                 selectedBarIndex = selectedChartBarIdx,
                 exchange = q.exchange,
+                exchangeTimezoneName = q.exchangeTimezoneName,
                 onJumpToMarkerBar = onJumpToMarkerBar
             )
         }

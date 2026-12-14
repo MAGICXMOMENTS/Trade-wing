@@ -490,7 +490,13 @@ fun AiLabScreen(
                             item {
                                 RlEquityCurveChart(
                                     strategyCurve = rl.strategyEquityCurve,
-                                    benchmarkCurve = rl.benchmarkEquityCurve
+                                    benchmarkCurve = rl.benchmarkEquityCurve,
+                                    backtestTimestampsSec = rl.backtestTimestampsSec,
+                                    bars = bundle.bars,
+                                    timeframe = bundle.timeframe,
+                                    exchange = q.exchange,
+                                    symbol = q.symbol,
+                                    exchangeTimezoneName = q.exchangeTimezoneName
                                 )
                             }
                         }

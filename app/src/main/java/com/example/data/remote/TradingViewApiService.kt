@@ -173,10 +173,13 @@ class TradingViewApiService(private val client: OkHttpClient) {
                     val existingMatchesPref = prefEx.isNotBlank() && existing?.exchange?.equals(prefEx, true) == true
                     val preferIndia = region == "india" && exUpper == "NSE"
                     val preferBinance = region == "crypto" && exUpper == "BINANCE"
+                    val existingTier = existing?.let { exchangePriorityTier(it.exchange) } ?: -1
+                    val candidateTier = exchangePriorityTier(exUpper)
+                    val sameTierHigherCap = candidateTier == existingTier && quote.marketCap > (existing?.marketCap ?: 0.0)
                     if (existing == null ||
                         (matchesPref && !existingMatchesPref) ||
                         (!existingMatchesPref && (preferIndia || preferBinance)) ||
-                        (!existingMatchesPref && !matchesPref && quote.marketCap > existing.marketCap)
+                        (!existingMatchesPref && !matchesPref && (candidateTier > existingTier || sameTierHigherCap))
                     ) {
                         collected[symUpper] = quote
                     }
@@ -357,12 +360,10 @@ class TradingViewApiService(private val client: OkHttpClient) {
                 }
             }
                 .filter { hit -> assetFilter == null || hit.assetClass == assetFilter }
-                .sortedByDescending {
-                    it.exchange.uppercase() in setOf(
-                        "NSE", "BSE", "NASDAQ", "NYSE", "BINANCE", "FX", "FX_IDC", "OANDA",
-                        "CME_MINI", "COMEX", "NYMEX", "CBOT", "TVC", "MCX"
-                    )
-                }
+                .sortedWith(
+                    compareByDescending<SymbolSearchResult> { exchangePriorityTier(it.exchange) }
+                        .thenByDescending { it.symbol.equals(query.trim(), ignoreCase = true) }
+                )
                 .distinctBy { "${it.exchange}:${it.symbol}" }
                 .take(32)
         }
@@ -502,5 +503,20 @@ class TradingViewApiService(private val client: OkHttpClient) {
 
     companion object {
         private const val TAG = "TradingViewApi"
+
+        private val PRIMARY_EXCHANGES = setOf(
+            "NASDAQ", "NYSE", "AMEX", "NSE", "BSE", "BINANCE", "FX", "FX_IDC", "OANDA",
+            "CME_MINI", "COMEX", "NYMEX", "CBOT", "TVC", "MCX", "SP", "DJ"
+        )
+        private val SECONDARY_MAJOR_EXCHANGES = setOf(
+            "LSE", "XETR", "EURONEXT", "TSX", "ASX", "TSE", "HKEX", "COINBASE",
+            "BYBIT", "OKX", "SIX", "SGX", "KRX"
+        )
+
+        fun exchangePriorityTier(exchange: String): Int = when (exchange.trim().uppercase()) {
+            in PRIMARY_EXCHANGES -> 2
+            in SECONDARY_MAJOR_EXCHANGES -> 1
+            else -> 0
+        }
     }
 }

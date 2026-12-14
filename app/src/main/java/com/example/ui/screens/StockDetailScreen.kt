@@ -79,6 +79,7 @@ import com.example.data.model.OscillatorType
 import com.example.data.model.TimeframeCategory
 import com.example.data.model.UiState
 import com.example.data.model.formatAssetNumber
+import com.example.data.model.formatSignalTimestamp
 import com.example.data.model.watchlistSymbolsMatch
 import com.example.data.remote.currencyFor
 import com.example.quant.StrongPredictionResult
@@ -121,8 +122,6 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.ChartDisplayPrefs
 import com.example.ui.viewmodel.TradePulseViewModel
 import com.example.worker.AlertMonitorScheduler
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 private enum class DetailWorkspaceTab(val label: String) {
@@ -451,7 +450,8 @@ fun StockDetailScreen(
                                 },
                                 onOpenFullChart = { viewModel.openFullScreenChart() },
                                 marketSessionStartSec = q.marketSessionStartSec,
-                                marketSessionEndSec = q.marketSessionEndSec
+                                marketSessionEndSec = q.marketSessionEndSec,
+                                exchangeTimezoneName = q.exchangeTimezoneName
                             )
 
                             CompactChartToolbarAndDrawer(
@@ -464,10 +464,13 @@ fun StockDetailScreen(
                             OscillatorSubChart(
                                 technicals = tech,
                                 oscillatorType = chartPrefs.selectedOscillator,
-                                hasForecastGap = true,
+                                hasForecastGap = predictedUp != null,
                                 visibleStartIndex = chartVisibleStart,
                                 visibleCount = chartVisibleCount,
-                                selectedIndex = selectedChartBarIdx
+                                selectedIndex = selectedChartBarIdx,
+                                compactTerminalMode = false,
+                                exchange = q.exchange,
+                                symbol = q.symbol
                             )
                         }
                     }
@@ -517,6 +520,7 @@ fun StockDetailScreen(
                                         isIntraday = selectedTimeframe.isIntraday,
                                         exchange = q.exchange,
                                         symbol = q.symbol,
+                                        exchangeTimezoneName = q.exchangeTimezoneName,
                                         selectedBarIndex = selectedChartBarIdx,
                                         onSelectMarker = { barIdx -> viewModel.setSelectedChartBarIdx(barIdx) }
                                     )
@@ -1428,13 +1432,11 @@ private fun ChartSignalHistoryCard(
     isIntraday: Boolean,
     exchange: String = "",
     symbol: String = "",
+    exchangeTimezoneName: String = "",
     selectedBarIndex: Int? = null,
     onSelectMarker: ((Int) -> Unit)? = null
 ) {
     val recent = remember(markers) { markers.takeLast(6).reversed() }
-    val dateFormatter = remember(isIntraday) {
-        SimpleDateFormat(if (isIntraday) "MMM d HH:mm" else "MMM d", Locale.US)
-    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = TerminalSurface),
@@ -1466,7 +1468,13 @@ private fun ChartSignalHistoryCard(
             recent.forEach { marker ->
                 val color = if (marker.isBuy) BullEmerald else BearCoral
                 val bg = if (marker.isBuy) BullEmeraldDim else BearCoralDim
-                val dateStr = dateFormatter.format(Date(marker.timestampSec * 1000L))
+                val dateStr = formatSignalTimestamp(
+                    timestampSec = marker.timestampSec,
+                    isIntraday = isIntraday,
+                    exchange = exchange,
+                    symbol = symbol,
+                    exchangeTimezoneName = exchangeTimezoneName
+                )
                 val isSelected = selectedBarIndex == marker.barIndex
                 val labelText = when {
                     marker.isBuy && marker.isStrong -> "STRONG BUY"

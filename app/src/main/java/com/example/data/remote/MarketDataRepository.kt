@@ -12,6 +12,7 @@ import com.example.data.model.TechnicalAnalysisResult
 import com.example.data.model.TradingViewQuote
 import com.example.data.model.detectAssetClass
 import com.example.data.model.findMatchingQuote
+import com.example.data.model.isExchangeMarketOpen
 import com.example.data.model.isIndianSymbol
 import com.example.data.model.normalizeBaseTicker
 import com.example.data.model.resolveCurrencySymbol
@@ -399,7 +400,8 @@ class MarketDataRepository {
                     assetClass = ac,
                     tvTicker = ticker,
                     marketSessionStartSec = rawChartPayload.marketSessionStartSec,
-                    marketSessionEndSec = rawChartPayload.marketSessionEndSec
+                    marketSessionEndSec = rawChartPayload.marketSessionEndSec,
+                    exchangeTimezoneName = rawChartPayload.exchangeTimezoneName
                 )
             }.also {
                 quoteCache[cleanSymbol] = it
@@ -410,8 +412,18 @@ class MarketDataRepository {
                 }
             }
 
-            // Sync active intraday bar's close/high/low with live TradingView quote when newer
-            val syncedBars = if (timeframe.isIntraday && rawChartPayload.bars.isNotEmpty() && tvQuote.price > 0.0) {
+            // Sync active intraday or open-market candle's close/high/low with live TradingView quote when newer
+            val isHigherTfActiveWindow = !timeframe.isIntraday && isExchangeMarketOpen(
+                exchange = tvQuote.exchange.ifBlank { targetEx },
+                symbol = cleanSymbol,
+                assetClass = tvQuote.assetClass,
+                sessionStartSec = tvQuote.marketSessionStartSec,
+                sessionEndSec = tvQuote.marketSessionEndSec
+            )
+            val syncedBars = if ((timeframe.isIntraday || isHigherTfActiveWindow) &&
+                rawChartPayload.bars.isNotEmpty() &&
+                tvQuote.price > 0.0
+            ) {
                 val lastBar = rawChartPayload.bars.last()
                 val relDiff = kotlin.math.abs(tvQuote.price - lastBar.close) / lastBar.close.coerceAtLeast(1e-7)
                 if (relDiff in 1e-6..0.05) {
@@ -422,6 +434,7 @@ class MarketDataRepository {
                     )
                 } else rawChartPayload.bars
             } else rawChartPayload.bars
+            val syncedAnalysisBars = if (analysisBars === rawChartPayload.bars) syncedBars else analysisBars
 
             val benchmarkSnapshot = benchmarkDef.await()
             computeBundle(
@@ -429,7 +442,7 @@ class MarketDataRepository {
                 targetEx = tvQuote.exchange.ifBlank { targetEx },
                 tvQuote = tvQuote,
                 chartBars = syncedBars,
-                analysisBars = analysisBars,
+                analysisBars = syncedAnalysisBars,
                 timeframe = timeframe,
                 precomputedBenchmark = benchmarkSnapshot
             )

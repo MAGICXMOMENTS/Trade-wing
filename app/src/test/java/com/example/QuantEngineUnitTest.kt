@@ -1171,4 +1171,291 @@ class QuantEngineUnitTest {
         )
         assertTrue(patterns.any { it.name == "Symmetrical Coil" })
     }
+
+    @Test
+    fun marketDateFormatting_isAccurateAcrossAll15TimeframesAndDeviceTimeZones() {
+        val originalDefaultTz = java.util.TimeZone.getDefault()
+        val deviceTimeZones = listOf("Asia/Kolkata", "America/Los_Angeles", "Europe/London", "UTC")
+
+        fun utcSec(year: Int, month: Int, day: Int, hour: Int, min: Int): Long {
+            return java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+                set(year, month, day, hour, min, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis / 1000L
+        }
+
+        // Key reference timestamps:
+        // US Dec 11, 2026 15:55 EST = 20:55 UTC (02:25 Dec 12 IST -> must NOT roll to Dec 12!)
+        val aaplIntradayCloseSec = utcSec(2026, java.util.Calendar.DECEMBER, 11, 20, 55)
+        // US Dec 11, 2026 09:30 EST = 14:30 UTC (Yahoo 1d bar)
+        val aaplYahooDailySec = utcSec(2026, java.util.Calendar.DECEMBER, 11, 14, 30)
+        // US Dec 1, 2026 00:00 EST = 05:00 UTC (Yahoo 1mo bar)
+        val aaplYahooMonthlySec = utcSec(2026, java.util.Calendar.DECEMBER, 1, 5, 0)
+        // TradingView WS / Binance daily & monthly midnight-UTC anchors
+        val tvWsDailyDec11Sec = utcSec(2026, java.util.Calendar.DECEMBER, 11, 0, 0)
+        val tvWsMonthlyDec1Sec = utcSec(2026, java.util.Calendar.DECEMBER, 1, 0, 0)
+        // NSE Dec 11, 2026 15:25 IST = 09:55 UTC
+        val nseIntradayCloseSec = utcSec(2026, java.util.Calendar.DECEMBER, 11, 9, 55)
+        // NSE Dec 11, 2026 09:15 IST = 03:45 UTC (Yahoo 1d bar)
+        val nseYahooDailySec = utcSec(2026, java.util.Calendar.DECEMBER, 11, 3, 45)
+        // NSE Dec 1, 2026 00:00 IST = Nov 30, 2026 18:30 UTC (Yahoo 1mo bar)
+        val nseYahooMonthlySec = utcSec(2026, java.util.Calendar.NOVEMBER, 30, 18, 30)
+        // ASX Dec 11, 2026 10:00 AEDT (UTC+11) = Dec 10, 2026 23:00 UTC
+        val asxDailySec = utcSec(2026, java.util.Calendar.DECEMBER, 10, 23, 0)
+        // Crypto Dec 11, 2026 23:55 UTC
+        val cryptoIntradaySec = utcSec(2026, java.util.Calendar.DECEMBER, 11, 23, 55)
+
+        try {
+            for (deviceTz in deviceTimeZones) {
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(deviceTz))
+
+                // Verify ALL 15 ChartTimeframes produce consistent header, axis, crosshair & signal dates
+                com.example.data.model.ChartTimeframe.entries.forEach { tf ->
+                    val tsUs = when {
+                        tf.isIntraday -> aaplIntradayCloseSec
+                        tf == com.example.data.model.ChartTimeframe.MAX -> aaplYahooMonthlySec
+                        else -> aaplYahooDailySec
+                    }
+                    val spanSec = when (tf) {
+                        com.example.data.model.ChartTimeframe.MIN1, com.example.data.model.ChartTimeframe.D1 -> 23_400L
+                        com.example.data.model.ChartTimeframe.MIN5, com.example.data.model.ChartTimeframe.MIN15, com.example.data.model.ChartTimeframe.W1 -> 5L * 86_400L
+                        com.example.data.model.ChartTimeframe.MIN30, com.example.data.model.ChartTimeframe.H1, com.example.data.model.ChartTimeframe.M1 -> 30L * 86_400L
+                        com.example.data.model.ChartTimeframe.H4, com.example.data.model.ChartTimeframe.M3 -> 90L * 86_400L
+                        com.example.data.model.ChartTimeframe.M6 -> 180L * 86_400L
+                        com.example.data.model.ChartTimeframe.YTD, com.example.data.model.ChartTimeframe.Y1 -> 365L * 86_400L
+                        com.example.data.model.ChartTimeframe.Y5 -> 1_825L * 86_400L
+                        com.example.data.model.ChartTimeframe.MAX -> 7_300L * 86_400L
+                    }
+                    val medianSpacing = when {
+                        tf == com.example.data.model.ChartTimeframe.MAX -> 30L * 86_400L
+                        tf == com.example.data.model.ChartTimeframe.Y5 -> 7L * 86_400L
+                        tf.isIntraday -> 300L
+                        else -> 86_400L
+                    }
+
+                    val header = com.example.data.model.formatChartHeaderDate(
+                        timestampSec = tsUs,
+                        timeframe = tf,
+                        medianSpacingSec = medianSpacing,
+                        exchange = "NASDAQ",
+                        symbol = "AAPL",
+                        exchangeTimezoneName = "America/New_York"
+                    )
+                    val expectedHeader = when {
+                        tf.isIntraday -> "Dec 11, 15:55 EST"
+                        tf == com.example.data.model.ChartTimeframe.MAX -> "Dec 2026"
+                        else -> "Dec 11, 2026"
+                    }
+                    assertEquals("TF=${tf.label} deviceTz=$deviceTz header", expectedHeader, header)
+
+                    val axis = com.example.data.model.formatChartAxisDate(
+                        timestampSec = tsUs,
+                        timeframe = tf,
+                        spanSec = spanSec,
+                        medianSpacingSec = medianSpacing,
+                        crossesMultipleYears = tf == com.example.data.model.ChartTimeframe.MAX || tf == com.example.data.model.ChartTimeframe.Y5,
+                        exchange = "NASDAQ",
+                        symbol = "AAPL"
+                    )
+                    assertTrue("TF=${tf.label} deviceTz=$deviceTz axis blank", axis.isNotBlank())
+                    if (tf == com.example.data.model.ChartTimeframe.MIN1 || tf == com.example.data.model.ChartTimeframe.D1) {
+                        assertEquals("15:55", axis)
+                    } else if (tf.isIntraday && spanSec <= 21L * 86_400L) {
+                        assertEquals("12/11 15:55", axis)
+                    } else if (tf == com.example.data.model.ChartTimeframe.MAX) {
+                        assertEquals("2026", axis)
+                    } else if (tf == com.example.data.model.ChartTimeframe.Y5 || tf == com.example.data.model.ChartTimeframe.Y1) {
+                        assertEquals("Dec '26", axis)
+                    }
+
+                    val crosshair = com.example.data.model.formatChartCrosshairAxisDate(
+                        timestampSec = tsUs,
+                        timeframe = tf,
+                        spanSec = spanSec,
+                        medianSpacingSec = medianSpacing,
+                        exchange = "NASDAQ",
+                        symbol = "AAPL"
+                    )
+                    val expectedCrosshair = when {
+                        tf.isIntraday && spanSec <= 90_000L -> "15:55"
+                        tf.isIntraday -> "12/11 15:55"
+                        tf == com.example.data.model.ChartTimeframe.MAX -> "Dec '26"
+                        else -> "Dec 11, '26"
+                    }
+                    assertEquals("TF=${tf.label} deviceTz=$deviceTz crosshair", expectedCrosshair, crosshair)
+                }
+
+                // TradingView WS 00:00 UTC daily & monthly bars must stay Dec 11 / Dec 2026 even in PST
+                assertEquals(
+                    "Dec 11, 2026",
+                    com.example.data.model.formatChartHeaderDate(
+                        timestampSec = tvWsDailyDec11Sec,
+                        timeframe = com.example.data.model.ChartTimeframe.M3,
+                        exchange = "NASDAQ",
+                        symbol = "AAPL"
+                    )
+                )
+                assertEquals(
+                    "Dec 2026",
+                    com.example.data.model.formatChartHeaderDate(
+                        timestampSec = tvWsMonthlyDec1Sec,
+                        timeframe = com.example.data.model.ChartTimeframe.MAX,
+                        medianSpacingSec = 30L * 86_400L,
+                        exchange = "CME_MINI",
+                        symbol = "ES1!"
+                    )
+                )
+
+                // Indian NSE Yahoo daily, intraday & 1mo bars stay IST Dec 11 / Dec 2026 even in PST or UTC
+                assertEquals(
+                    "Dec 11, 15:25 IST",
+                    com.example.data.model.formatSignalTimestamp(
+                        timestampSec = nseIntradayCloseSec,
+                        isIntraday = true,
+                        exchange = "NSE",
+                        symbol = "RELIANCE"
+                    )
+                )
+                assertEquals(
+                    "Dec 11, 2026",
+                    com.example.data.model.formatChartHeaderDate(
+                        timestampSec = nseYahooDailySec,
+                        timeframe = com.example.data.model.ChartTimeframe.M3,
+                        exchange = "NSE",
+                        symbol = "RELIANCE"
+                    )
+                )
+                assertEquals(
+                    "Dec 2026",
+                    com.example.data.model.formatChartHeaderDate(
+                        timestampSec = nseYahooMonthlySec,
+                        timeframe = com.example.data.model.ChartTimeframe.MAX,
+                        medianSpacingSec = 30L * 86_400L,
+                        exchange = "NSE",
+                        symbol = "RELIANCE.NS"
+                    )
+                )
+
+                // ASX 23:00 UTC Dec 10 = Dec 11 AEDT
+                assertEquals(
+                    "Dec 11, 2026",
+                    com.example.data.model.formatChartHeaderDate(
+                        timestampSec = asxDailySec,
+                        timeframe = com.example.data.model.ChartTimeframe.Y1,
+                        exchange = "ASX",
+                        symbol = "BHP.AX"
+                    )
+                )
+
+                // Crypto & FX UTC consistency
+                assertEquals(
+                    "Dec 11, 23:55 UTC",
+                    com.example.data.model.formatChartHeaderDate(
+                        timestampSec = cryptoIntradaySec,
+                        timeframe = com.example.data.model.ChartTimeframe.MIN5,
+                        exchange = "BINANCE",
+                        symbol = "BTCUSDT"
+                    )
+                )
+                assertEquals(
+                    "Dec 11, 23:55 UTC",
+                    com.example.data.model.formatSignalTimestamp(
+                        timestampSec = cryptoIntradaySec,
+                        isIntraday = true,
+                        exchange = "FX",
+                        symbol = "EURUSD"
+                    )
+                )
+
+                // Explicit exchangeTimezoneName overrides unknown exchange suffix
+                assertEquals(
+                    "Dec 11, 15:25 JST",
+                    com.example.data.model.formatSignalTimestamp(
+                        timestampSec = utcSec(2026, java.util.Calendar.DECEMBER, 11, 6, 25),
+                        isIntraday = true,
+                        exchange = "",
+                        symbol = "7203",
+                        exchangeTimezoneName = "Asia/Tokyo"
+                    )
+                )
+            }
+        } finally {
+            java.util.TimeZone.setDefault(originalDefaultTz)
+        }
+
+        // Primary US/India/Crypto/FX exchanges must strictly outrank cross-listings like BCS
+        assertTrue(
+            com.example.data.remote.TradingViewApiService.exchangePriorityTier("NASDAQ") >
+                com.example.data.remote.TradingViewApiService.exchangePriorityTier("BCS")
+        )
+        assertTrue(
+            com.example.data.remote.TradingViewApiService.exchangePriorityTier("NSE") >
+                com.example.data.remote.TradingViewApiService.exchangePriorityTier("LSE")
+        )
+        assertTrue(
+            com.example.data.remote.TradingViewApiService.exchangePriorityTier("LSE") >
+                com.example.data.remote.TradingViewApiService.exchangePriorityTier("BCS")
+        )
+    }
+
+    @Test
+    fun crossDay24hAxisAndRlEquityTimestamps_alignPrecisely() {
+        fun utcSec(year: Int, month: Int, day: Int, hour: Int, min: Int): Long {
+            return java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+                set(year, month, day, hour, min, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis / 1000L
+        }
+
+        // 24h Crypto 1D spanning Dec 10 23:00 -> Dec 11 22:55 (crossesMultipleDays = true, span <= 90_000s)
+        val btcStart = utcSec(2026, java.util.Calendar.DECEMBER, 10, 23, 0)
+        val btcEnd = utcSec(2026, java.util.Calendar.DECEMBER, 11, 22, 55)
+        val btcAxis = com.example.data.model.formatChartAxisDate(
+            timestampSec = btcEnd,
+            timeframe = com.example.data.model.ChartTimeframe.D1,
+            spanSec = btcEnd - btcStart,
+            medianSpacingSec = 300L,
+            crossesMultipleDays = true,
+            exchange = "BINANCE",
+            symbol = "BTCUSDT"
+        )
+        assertEquals("12/11 22:55", btcAxis)
+        val btcCrosshair = com.example.data.model.formatChartCrosshairAxisDate(
+            timestampSec = btcStart,
+            timeframe = com.example.data.model.ChartTimeframe.D1,
+            spanSec = btcEnd - btcStart,
+            medianSpacingSec = 300L,
+            crossesMultipleDays = true,
+            exchange = "BINANCE",
+            symbol = "BTCUSDT"
+        )
+        assertEquals("12/10 23:00", btcCrosshair)
+
+        // Single-day Stock 1D keeps clean HH:mm ticks (crossesMultipleDays = false)
+        val usOpen = utcSec(2026, java.util.Calendar.DECEMBER, 11, 14, 30) // 09:30 EST
+        val usClose = utcSec(2026, java.util.Calendar.DECEMBER, 11, 20, 55) // 15:55 EST
+        assertEquals(
+            "15:55",
+            com.example.data.model.formatChartAxisDate(
+                timestampSec = usClose,
+                timeframe = com.example.data.model.ChartTimeframe.D1,
+                spanSec = usClose - usOpen,
+                medianSpacingSec = 300L,
+                crossesMultipleDays = false,
+                exchange = "NASDAQ",
+                symbol = "AAPL"
+            )
+        )
+
+        // RL policy backtestTimestampsSec aligns 1:1 with strategy & benchmark equity curves
+        val bars = generateDeterministicUptrendBars(80)
+        val tech = TechnicalIndicatorEngine.analyze("NVDA", bars)
+        val rl = RlTradingAgent.evaluatePolicy("NVDA", bars, tech)
+        assertEquals(rl.strategyEquityCurve.size, rl.benchmarkEquityCurve.size)
+        assertEquals(rl.strategyEquityCurve.size, rl.backtestTimestampsSec.size)
+        assertEquals(bars.last().timestampSec, rl.backtestTimestampsSec.last())
+        for (i in 1 until rl.backtestTimestampsSec.size) {
+            assertTrue(rl.backtestTimestampsSec[i] > rl.backtestTimestampsSec[i - 1])
+        }
+    }
 }

@@ -55,6 +55,7 @@ import com.example.data.model.PatternBotStatus
 import com.example.data.model.RecognizedPattern
 import com.example.data.model.UiState
 import com.example.data.model.formatAssetNumber
+import com.example.data.model.formatSignalTimestamp
 import com.example.ui.theme.AiCyan
 import com.example.ui.theme.AiCyanDim
 import com.example.ui.theme.BearCoral
@@ -361,6 +362,21 @@ private fun IntradayScannerSetupRow(
             style = MaterialTheme.typography.bodySmall,
             color = TextSecondary
         )
+
+        if (setup.lastBarTimestampSec > 0L) {
+            val barTimeText = formatSignalTimestamp(
+                timestampSec = setup.lastBarTimestampSec,
+                isIntraday = setup.timeframe.isIntraday,
+                exchange = setup.exchange,
+                symbol = setup.symbol,
+                assetClass = setup.assetClass
+            )
+            Text(
+                text = "${setup.exchange.ifBlank { setup.assetClass.shortBadge }} • ${setup.timeframe.label} bar: $barTimeText • Vol ${String.format(Locale.US, "%.1fx", setup.volumeRatio)} • RSI ${String.format(Locale.US, "%.1f", setup.rsi14)}",
+                style = MonoNumericSmall,
+                color = TextMuted
+            )
+        }
 
         if (setup.patternName != null) {
             Surface(

@@ -133,6 +133,7 @@ object RlTradingAgent {
         // Walk-forward backtest on unseen bars [splitIdx .. bars.lastIndex]
         val strategyEquity = mutableListOf(100.0)
         val benchmarkEquity = mutableListOf(100.0)
+        val backtestTimestamps = mutableListOf(bars[splitIdx - 1].timestampSec)
         val strategyReturns = mutableListOf<Double>()
         var trades = 0
         var wins = 0
@@ -155,6 +156,7 @@ object RlTradingAgent {
 
             strategyEquity.add(strategyEquity.last() * (1.0 + stratRet))
             benchmarkEquity.add(benchmarkEquity.last() * (1.0 + barRet))
+            backtestTimestamps.add(bars[t].timestampSec)
         }
 
         val strategyTotalRetPct = strategyEquity.last() - 100.0
@@ -218,7 +220,8 @@ object RlTradingAgent {
             episodesTrained = episodes,
             strategyEquityCurve = strategyEquity,
             benchmarkEquityCurve = benchmarkEquity,
-            rationale = rationale
+            rationale = rationale,
+            backtestTimestampsSec = backtestTimestamps
         )
     }
 

@@ -18,7 +18,8 @@ data class HistoricalChartPayload(
     val exchangeName: String,
     val bars: List<OhlcvBar>,
     val marketSessionStartSec: Long = 0L,
-    val marketSessionEndSec: Long = 0L
+    val marketSessionEndSec: Long = 0L,
+    val exchangeTimezoneName: String = ""
 )
 
 class YahooFinanceApiService(private val client: OkHttpClient) {
@@ -218,6 +219,7 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
             val regularPeriod = meta.optJSONObject("currentTradingPeriod")?.optJSONObject("regular")
             val marketSessionStartSec = regularPeriod?.optLong("start", 0L)?.takeIf { it > 0L } ?: 0L
             val marketSessionEndSec = regularPeriod?.optLong("end", 0L)?.takeIf { it > 0L } ?: 0L
+            val exchangeTimezoneName = meta.optString("exchangeTimezoneName", "").trim()
             val rawExchange = meta.optString("exchangeName", exchange).trim()
             val exchangeName = when (rawExchange.uppercase()) {
                 "NSI" -> "NSE"
@@ -298,7 +300,8 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
                 exchangeName = exchangeName,
                 bars = bars,
                 marketSessionStartSec = marketSessionStartSec,
-                marketSessionEndSec = marketSessionEndSec
+                marketSessionEndSec = marketSessionEndSec,
+                exchangeTimezoneName = exchangeTimezoneName
             )
         }
     }
@@ -335,7 +338,10 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
             sentimentScore = (changePct * 5.0).toInt().coerceIn(-100, 100),
             sentimentLabel = if (changePct >= 0.5) "Bullish" else if (changePct <= -0.5) "Bearish" else "Neutral",
             assetClass = ac,
-            tvTicker = com.example.data.model.toCanonicalTvTicker(payload.symbol, payload.exchangeName, ac)
+            tvTicker = com.example.data.model.toCanonicalTvTicker(payload.symbol, payload.exchangeName, ac),
+            marketSessionStartSec = payload.marketSessionStartSec,
+            marketSessionEndSec = payload.marketSessionEndSec,
+            exchangeTimezoneName = payload.exchangeTimezoneName
         )
     }
 
@@ -423,8 +429,15 @@ class YahooFinanceApiService(private val client: OkHttpClient) {
                 ex == "ASX" -> "$clean.AX"
                 ex == "XETR" || ex == "FWB" -> "$clean.DE"
                 ex == "EURONEXT" -> "$clean.PA"
+                ex == "MIL" -> "$clean.MI"
+                ex == "BME" -> "$clean.MC"
+                ex == "SIX" -> "$clean.SW"
                 ex == "TSE" -> "$clean.T"
                 ex == "HKEX" -> "$clean.HK"
+                ex == "SGX" -> "$clean.SI"
+                ex == "KRX" -> "$clean.KS"
+                ex == "BCS" -> "$clean.SN"
+                ex == "BMV" || ex == "BIVA" -> "$clean.MX"
                 ex.isBlank() && clean in KNOWN_NSE_SYMBOLS -> "$clean.NS"
                 else -> base
             }

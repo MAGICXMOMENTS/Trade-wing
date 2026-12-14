@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
@@ -93,7 +94,12 @@ import com.example.data.model.computeCandleCountdown
 import com.example.data.model.detectAssetClass
 import com.example.data.model.formatAssetNumber
 import com.example.data.model.formatAssetPrice
+import com.example.data.model.formatChartAxisDate
+import com.example.data.model.formatChartCrosshairAxisDate
+import com.example.data.model.formatChartHeaderDate
 import com.example.data.model.formatPositionShares
+import com.example.data.model.formatWithZone
+import com.example.data.model.resolveEffectiveBarTimeZoneId
 import com.example.quant.TechnicalIndicatorEngine
 import com.example.ui.theme.AiCyan
 import com.example.ui.theme.AiCyanDim
@@ -170,6 +176,7 @@ fun PriceCandlestickChart(
     showLevelStrip: Boolean = true,
     marketSessionStartSec: Long = 0L,
     marketSessionEndSec: Long = 0L,
+    exchangeTimezoneName: String = "",
     modifier: Modifier = Modifier
 ) {
     if (bars.isEmpty()) return
@@ -283,7 +290,7 @@ fun PriceCandlestickChart(
     }
 
     val activeGlobalIdx = resolvedGlobalIndex?.coerceIn(startIndex, endIndex - 1) ?: (endIndex - 1)
-    val activeBar = bars[activeGlobalIdx]
+    val activeBar = displayBars[activeGlobalIdx]
     val activeMarker = markerByGlobalIdx[activeGlobalIdx]
 
     val medianSpacingSec = remember(visibleBars) {
@@ -301,31 +308,22 @@ fun PriceCandlestickChart(
         else 0L
     }
     val isIntradayBars = timeframe?.isIntraday ?: (medianSpacingSec < 43_200L)
-    val spansMultipleDays = spanSec > 90_000L
-
-    val headerDateFormatter = remember(isIntradayBars, timeframe) {
-        val pattern = when {
-            timeframe == ChartTimeframe.Y5 || timeframe == ChartTimeframe.MAX -> "MMM d, yyyy"
-            isIntradayBars -> "MMM d HH:mm"
-            else -> "MMM d, yyyy"
-        }
-        SimpleDateFormat(pattern, Locale.US)
+    val resolvedAssetClass = remember(technicals.symbol, exchangeHint) {
+        detectAssetClass(technicals.symbol, exchangeHint)
     }
-    val axisDateFormatter = remember(isIntradayBars, spansMultipleDays, timeframe, spanSec) {
-        val pattern = when {
-            timeframe == ChartTimeframe.MAX -> when {
-                spanSec <= 120L * 86_400L -> "MMM d"
-                spanSec <= 420L * 86_400L -> "MMM ''yy"
-                else -> "yyyy"
-            }
-            timeframe == ChartTimeframe.Y5 -> "MMM ''yy"
-            timeframe == ChartTimeframe.YTD -> if (spanSec > 320L * 86_400L) "MMM ''yy" else "MMM d"
-            isIntradayBars && !spansMultipleDays -> "HH:mm"
-            isIntradayBars -> "MM/dd HH:mm"
-            timeframe == ChartTimeframe.Y1 -> "MMM ''yy"
-            else -> "MMM d"
+    val (crossesMultipleYears, crossesMultipleDays) = remember(visibleBars, resolvedAssetClass, exchangeHint, technicals.symbol, exchangeTimezoneName, isIntradayBars) {
+        if (visibleBars.size < 2) false to false
+        else {
+            val firstTs = visibleBars.first().timestampSec
+            val lastTs = visibleBars.last().timestampSec
+            val firstTz = resolveEffectiveBarTimeZoneId(firstTs, isIntradayBars, exchangeHint, technicals.symbol, resolvedAssetClass, exchangeTimezoneName)
+            val lastTz = resolveEffectiveBarTimeZoneId(lastTs, isIntradayBars, exchangeHint, technicals.symbol, resolvedAssetClass, exchangeTimezoneName)
+            val firstYear = formatWithZone("yyyy", firstTs, firstTz)
+            val lastYear = formatWithZone("yyyy", lastTs, lastTz)
+            val firstDay = formatWithZone("yyyy-MM-dd", firstTs, firstTz)
+            val lastDay = formatWithZone("yyyy-MM-dd", lastTs, lastTz)
+            (firstYear != lastYear) to (firstDay != lastDay)
         }
-        SimpleDateFormat(pattern, Locale.US)
     }
     val liveTimeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
@@ -346,9 +344,6 @@ fun PriceCandlestickChart(
             currentClockMs = System.currentTimeMillis()
             delay(1_000L)
         }
-    }
-    val resolvedAssetClass = remember(technicals.symbol, exchangeHint) {
-        detectAssetClass(technicals.symbol, exchangeHint)
     }
     val lastBarTsSec = bars.lastOrNull()?.timestampSec ?: 0L
     val candleCountdown = if (timeframe != null) {
@@ -406,6 +401,14 @@ fun PriceCandlestickChart(
             textSize = axisLabelPx
             textAlign = Paint.Align.CENTER
             typeface = Typeface.MONOSPACE
+        }
+    }
+    val crosshairAxisTextPaint = remember(axisLabelPx) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.White.toArgb()
+            textSize = axisLabelPx
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
     }
     val livePricePaint = remember(priceTagPx) {
@@ -585,13 +588,70 @@ fun PriceCandlestickChart(
                         }
                     }
                 }
-                Text(
-                    text = "${headerDateFormatter.format(Date(activeBar.timestampSec * 1000L))}  O:${formatCompact(activeBar.open, exchangeHint, symHint)} H:${formatCompact(activeBar.high, exchangeHint, symHint)} L:${formatCompact(activeBar.low, exchangeHint, symHint)} C:${formatCompact(activeBar.close, exchangeHint, symHint)}",
-                    style = MonoNumericSmall,
-                    color = if (activeBar.close >= activeBar.open) BullEmerald else BearCoral,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                val isCrosshairPinned = resolvedGlobalIndex != null && resolvedGlobalIndex in startIndex until endIndex
+                val activeDateText = formatChartHeaderDate(
+                    timestampSec = activeBar.timestampSec,
+                    timeframe = timeframe,
+                    isIntraday = isIntradayBars,
+                    medianSpacingSec = medianSpacingSec,
+                    exchange = exchangeHint,
+                    symbol = symHint,
+                    assetClass = resolvedAssetClass,
+                    exchangeTimezoneName = exchangeTimezoneName
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isCrosshairPinned) {
+                        Surface(
+                            color = AiCyanDim,
+                            border = BorderStroke(1.dp, AiCyan.copy(alpha = 0.65f)),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { updateSelection(null) }
+                                .testTag("chart_pinned_date_clear")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = activeDateText,
+                                    style = MonoNumericSmall,
+                                    color = AiCyan,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Reset to latest bar",
+                                    tint = AiCyan,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = activeDateText,
+                            style = MonoNumericSmall,
+                            color = TextSecondary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                    val ohlcPrefix = if (candleStyle == ChartCandleStyle.HEIKIN_ASHI) "HA " else ""
+                    Text(
+                        text = "${ohlcPrefix}O:${formatCompact(activeBar.open, exchangeHint, symHint)} H:${formatCompact(activeBar.high, exchangeHint, symHint)} L:${formatCompact(activeBar.low, exchangeHint, symHint)} C:${formatCompact(activeBar.close, exchangeHint, symHint)}",
+                        style = MonoNumericSmall,
+                        color = if (activeBar.close >= activeBar.open) BullEmerald else BearCoral,
+                        maxLines = 1
+                    )
+                }
                 if (!compactTerminalMode && activeMarker != null) {
                     val tagTitle = when {
                         activeMarker.isBuy && activeMarker.isStrong -> "STRONG BUY (${activeMarker.score}%)"
@@ -692,7 +752,11 @@ fun PriceCandlestickChart(
                     label = if (crosshairScrubMode) "Crosshair: Scrub" else "Drag: Swipe",
                     icon = Icons.Filled.MyLocation,
                     active = crosshairScrubMode,
-                    onClick = { crosshairScrubMode = !crosshairScrubMode },
+                    onClick = {
+                        val next = !crosshairScrubMode
+                        crosshairScrubMode = next
+                        if (!next) updateSelection(null)
+                    },
                     modifier = Modifier.testTag("chart_crosshair_mode_toggle")
                 )
                 ChartControlPill(
@@ -977,7 +1041,9 @@ fun PriceCandlestickChart(
                                         val nextZoom = (prevZoom / zoom).coerceIn(minZoomBars.toFloat(), displayBars.size.toFloat())
                                         zoomBarsFloat = nextZoom
                                         val nextMaxPan = (displayBars.size - nextZoom).coerceAtLeast(0f)
-                                        val candlePlotW = (size.width * PLOT_AREA_FRACTION).coerceAtLeast(40f)
+                                        val curPan = scrollFromRightFloat.roundToInt().coerceIn(0, nextMaxPan.roundToInt())
+                                        val curReserve = if (predictedUp != null && curPan == 0) projReservePx else 0f
+                                        val candlePlotW = (size.width * PLOT_AREA_FRACTION - curReserve).coerceAtLeast(40f)
                                         val panBars = (pan.x / candlePlotW) * nextZoom
                                         scrollFromRightFloat = (scrollFromRightFloat + panBars).coerceIn(0f, nextMaxPan)
                                     }
@@ -1008,7 +1074,9 @@ fun PriceCandlestickChart(
                                         val curZoom = zoomBarsFloat.coerceIn(minZoomBars.toFloat(), displayBars.size.toFloat())
                                         val curMaxPan = (displayBars.size - curZoom).coerceAtLeast(0f)
                                         if (curMaxPan > 0f) {
-                                            val candlePlotW = (size.width * PLOT_AREA_FRACTION).coerceAtLeast(40f)
+                                            val curPan = scrollFromRightFloat.roundToInt().coerceIn(0, curMaxPan.roundToInt())
+                                            val curReserve = if (predictedUp != null && curPan == 0) projReservePx else 0f
+                                            val candlePlotW = (size.width * PLOT_AREA_FRACTION - curReserve).coerceAtLeast(40f)
                                             val panBars = (dx / candlePlotW) * curZoom
                                             scrollFromRightFloat = (scrollFromRightFloat + panBars).coerceIn(0f, curMaxPan)
                                         }
@@ -1206,7 +1274,31 @@ fun PriceCandlestickChart(
 
                 val stepX = candlePlotW / visibleBars.size.coerceAtLeast(1)
 
-                // X-Axis time/date labels
+                val visibleCrosshairIdx = resolvedGlobalIndex?.takeIf { it in startIndex until endIndex }
+                val crosshairAxisText = visibleCrosshairIdx?.let { gIdx ->
+                    formatChartCrosshairAxisDate(
+                        timestampSec = displayBars[gIdx].timestampSec,
+                        timeframe = timeframe,
+                        isIntraday = isIntradayBars,
+                        spanSec = spanSec,
+                        medianSpacingSec = medianSpacingSec,
+                        crossesMultipleDays = crossesMultipleDays,
+                        exchange = exchangeHint,
+                        symbol = symHint,
+                        assetClass = resolvedAssetClass,
+                        exchangeTimezoneName = exchangeTimezoneName
+                    )
+                }
+                val crosshairPillBounds = if (visibleCrosshairIdx != null && crosshairAxisText != null) {
+                    val localIdx = visibleCrosshairIdx - startIndex
+                    val cx = stepX * localIdx + stepX * 0.5f
+                    val textW = crosshairAxisTextPaint.measureText(crosshairAxisText)
+                    val pillW = (textW + 12f).coerceAtMost(plotW - 4f)
+                    val pillLeft = (cx - pillW / 2f).coerceIn(2f, (plotW - pillW - 2f).coerceAtLeast(2f))
+                    pillLeft..(pillLeft + pillW)
+                } else null
+
+                // X-Axis time/date labels (non-overlapping, anchored to market/bar timezone)
                 val tickIndices = if (visibleBars.size <= 4) {
                     visibleBars.indices.toList()
                 } else {
@@ -1217,17 +1309,40 @@ fun PriceCandlestickChart(
                         visibleBars.lastIndex
                     ).distinct()
                 }
+                var lastTickRight = Float.NEGATIVE_INFINITY
                 tickIndices.forEach { tIdx ->
-                    val label = axisDateFormatter.format(Date(visibleBars[tIdx].timestampSec * 1000L))
-                    val rawX = stepX * tIdx + stepX * 0.5f
-                    val halfText = xAxisTextPaint.measureText(label) / 2f
-                    val clampedX = rawX.coerceIn(halfText + 2f, (plotW - halfText - 2f).coerceAtLeast(halfText + 2f))
-                    drawContext.canvas.nativeCanvas.drawText(
-                        label,
-                        clampedX,
-                        h - 4f,
-                        xAxisTextPaint
+                    val label = formatChartAxisDate(
+                        timestampSec = visibleBars[tIdx].timestampSec,
+                        timeframe = timeframe,
+                        isIntraday = isIntradayBars,
+                        spanSec = spanSec,
+                        medianSpacingSec = medianSpacingSec,
+                        crossesMultipleYears = crossesMultipleYears,
+                        crossesMultipleDays = crossesMultipleDays,
+                        exchange = exchangeHint,
+                        symbol = symHint,
+                        assetClass = resolvedAssetClass,
+                        exchangeTimezoneName = exchangeTimezoneName
                     )
+                    val rawX = stepX * tIdx + stepX * 0.5f
+                    val textW = xAxisTextPaint.measureText(label)
+                    val halfText = textW / 2f
+                    val clampedX = rawX.coerceIn(halfText + 2f, (plotW - halfText - 2f).coerceAtLeast(halfText + 2f))
+                    val tickLeft = clampedX - halfText
+                    val tickRight = clampedX + halfText
+                    val overlapsPrev = tickLeft < lastTickRight + 8f
+                    val overlapsCrosshair = crosshairPillBounds != null &&
+                        tickLeft <= crosshairPillBounds.endInclusive + 6f &&
+                        tickRight >= crosshairPillBounds.start - 6f
+                    if (!overlapsPrev && !overlapsCrosshair) {
+                        drawContext.canvas.nativeCanvas.drawText(
+                            label,
+                            clampedX,
+                            h - 4f,
+                            xAxisTextPaint
+                        )
+                        lastTickRight = tickRight
+                    }
                 }
 
                 // PRO Indicator 1: Visible-Range Volume Profile (VPVR) + POC + Value Area
@@ -2392,7 +2507,7 @@ fun PriceCandlestickChart(
                     }
                 }
 
-                // Vertical + Horizontal Crosshair Lines
+                // Vertical + Horizontal Crosshair Lines + TradingView-style X-Axis Date Pill
                 resolvedGlobalIndex?.takeIf { it in startIndex until endIndex }?.let { gIdx ->
                     val localIdx = gIdx - startIndex
                     val cx = stepX * localIdx + stepX * 0.5f
@@ -2417,6 +2532,31 @@ fun PriceCandlestickChart(
                         radius = 4.5f,
                         center = Offset(cx, cy)
                     )
+                    if (crosshairAxisText != null && crosshairPillBounds != null) {
+                        val pillLeft = crosshairPillBounds.start
+                        val pillW = crosshairPillBounds.endInclusive - crosshairPillBounds.start
+                        val pillTop = (chartBottom + 1.5f).coerceAtMost(h - 14f)
+                        val pillH = (h - pillTop - 1f).coerceAtLeast(12f)
+                        drawRoundRect(
+                            color = ObsidianBg,
+                            topLeft = Offset(pillLeft, pillTop),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(4f, 4f)
+                        )
+                        drawRoundRect(
+                            color = AiCyan.copy(alpha = 0.85f),
+                            topLeft = Offset(pillLeft, pillTop),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(4f, 4f),
+                            style = Stroke(width = 1.2f)
+                        )
+                        drawContext.canvas.nativeCanvas.drawText(
+                            crosshairAxisText,
+                            pillLeft + pillW / 2f,
+                            pillTop + pillH / 2f + axisLabelPx * 0.35f,
+                            crosshairAxisTextPaint
+                        )
+                    }
                 }
 
                 // Draw non-overlapping Right Y-Axis grid scale labels last after all level pills are placed
@@ -2546,6 +2686,9 @@ fun OscillatorSubChart(
     visibleStartIndex: Int = 0,
     visibleCount: Int? = null,
     selectedIndex: Int? = null,
+    compactTerminalMode: Boolean = false,
+    exchange: String = "",
+    symbol: String = technicals.symbol,
     paneHeight: Dp = 106.dp,
     modifier: Modifier = Modifier
 ) {
@@ -2555,6 +2698,7 @@ fun OscillatorSubChart(
     val safeStart = visibleStartIndex.coerceIn(0, (totalCount - 1).coerceAtLeast(0))
     val safeCount = (visibleCount ?: (totalCount - safeStart)).coerceIn(1, totalCount - safeStart)
     val safeEnd = (safeStart + safeCount).coerceAtMost(totalCount)
+    val pinnedIdx = selectedIndex?.takeIf { it in safeStart until safeEnd }
 
     val density = LocalDensity.current
     val axisLabelPx = with(density) { 9.5.sp.toPx() }
@@ -2575,9 +2719,9 @@ fun OscillatorSubChart(
         modifier = modifier
             .fillMaxWidth()
             .height(paneHeight)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(if (compactTerminalMode) 10.dp else 12.dp))
             .background(TerminalSurface)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .padding(horizontal = if (compactTerminalMode) 6.dp else 12.dp, vertical = 6.dp)
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
@@ -2767,23 +2911,31 @@ fun OscillatorSubChart(
             }
         }
 
+        val rsiVal = pinnedIdx?.let { technicals.rsiSeries.getOrNull(it) } ?: technicals.rsi14
+        val macdVal = pinnedIdx?.let { technicals.macdSeries.getOrNull(it) } ?: technicals.macd
+        val sigVal = pinnedIdx?.let { technicals.macdSignalSeries.getOrNull(it) } ?: technicals.macdSignal
+        val stochKVal = pinnedIdx?.let { technicals.stochKSeries.getOrNull(it) } ?: technicals.stochK
+        val stochDVal = pinnedIdx?.let { technicals.stochDSeries.getOrNull(it) } ?: technicals.stochD
+        val mfiVal = pinnedIdx?.let { technicals.mfiSeries.getOrNull(it) } ?: technicals.mfi14
+        val sqzFlag = pinnedIdx?.let { technicals.squeezeOnSeries.getOrNull(it) } ?: technicals.squeezeOnSeries.lastOrNull { it != null }
+        val sqzMom = pinnedIdx?.let { technicals.squeezeMomentumSeries.getOrNull(it) } ?: technicals.squeezeMomentumSeries.lastOrNull { it != null } ?: 0.0
+
         val headerText = when (oscillatorType) {
-            OscillatorType.RSI -> "RSI(14): ${fmt(technicals.rsi14)}"
-            OscillatorType.MACD -> "MACD: ${fmt(technicals.macd)} / Sig: ${fmt(technicals.macdSignal)}"
-            OscillatorType.STOCHASTIC -> "Stoch %K/%D: ${fmt(technicals.stochK)} / ${fmt(technicals.stochD)}"
-            OscillatorType.MFI -> "MFI(14): ${fmt(technicals.mfi14)} (Vol-Weighted)"
+            OscillatorType.RSI -> "RSI(14): ${fmt(rsiVal)}"
+            OscillatorType.MACD -> "MACD: ${formatAssetNumber(macdVal, exchange, symbol)} / Sig: ${formatAssetNumber(sigVal, exchange, symbol)}"
+            OscillatorType.STOCHASTIC -> "Stoch %K/%D: ${fmt(stochKVal)} / ${fmt(stochDVal)}"
+            OscillatorType.MFI -> "MFI(14): ${fmt(mfiVal)} (Vol-Weighted)"
             OscillatorType.SQUEEZE_MOMENTUM -> {
-                val sqz = technicals.squeezeOnSeries.lastOrNull { it != null }
-                val mom = technicals.squeezeMomentumSeries.lastOrNull { it != null } ?: 0.0
-                val tag = if (sqz == true) "SQUEEZE ON" else "FIRED"
-                "TTM Squeeze ($tag): ${String.format(Locale.US, "%+.2f", mom)}"
+                val tag = if (sqzFlag == true) "SQUEEZE ON" else "FIRED"
+                val momPrefix = if (sqzMom >= 0.0) "+" else "-"
+                "TTM Squeeze ($tag): $momPrefix${formatAssetNumber(abs(sqzMom), exchange, symbol)}"
             }
         }
 
         Text(
             text = headerText,
             style = MonoNumericSmall,
-            color = TextSecondary,
+            color = if (pinnedIdx != null) AiCyan else TextSecondary,
             modifier = Modifier.align(Alignment.TopStart)
         )
     }
@@ -2793,9 +2945,56 @@ fun OscillatorSubChart(
 fun RlEquityCurveChart(
     strategyCurve: List<Double>,
     benchmarkCurve: List<Double>,
+    backtestTimestampsSec: List<Long> = emptyList(),
+    bars: List<OhlcvBar> = emptyList(),
+    timeframe: ChartTimeframe? = null,
+    exchange: String = "",
+    symbol: String = "",
+    exchangeTimezoneName: String = "",
     modifier: Modifier = Modifier
 ) {
     if (strategyCurve.size < 2 || benchmarkCurve.size < 2) return
+
+    val curveCount = min(strategyCurve.size, benchmarkCurve.size)
+    val usedExactBacktestTimestamps = backtestTimestampsSec.size >= curveCount
+    val curveTimestamps = remember(backtestTimestampsSec, bars, curveCount, usedExactBacktestTimestamps) {
+        when {
+            usedExactBacktestTimestamps -> backtestTimestampsSec.take(curveCount)
+            bars.size >= curveCount -> bars.takeLast(curveCount).map { it.timestampSec }
+            else -> emptyList()
+        }
+    }
+    val effectiveTimeframe = if (usedExactBacktestTimestamps && bars.size < curveCount) null else timeframe
+    val spanSec = remember(curveTimestamps) {
+        if (curveTimestamps.size >= 2) (curveTimestamps.last() - curveTimestamps.first()).coerceAtLeast(0L)
+        else 0L
+    }
+    val medianSpacingSec = remember(curveTimestamps) {
+        if (curveTimestamps.size < 2) 86_400L
+        else {
+            val deltas = (1 until curveTimestamps.size)
+                .map { curveTimestamps[it] - curveTimestamps[it - 1] }
+                .filter { it > 0L }
+                .sorted()
+            if (deltas.isEmpty()) 86_400L else deltas[deltas.size / 2]
+        }
+    }
+    val isIntradayBars = effectiveTimeframe?.isIntraday ?: (medianSpacingSec < 43_200L)
+    val resolvedAssetClass = remember(symbol, exchange) { detectAssetClass(symbol, exchange) }
+    val (crossesMultipleYears, crossesMultipleDays) = remember(curveTimestamps, resolvedAssetClass, exchange, symbol, exchangeTimezoneName, isIntradayBars) {
+        if (curveTimestamps.size < 2) false to false
+        else {
+            val firstTs = curveTimestamps.first()
+            val lastTs = curveTimestamps.last()
+            val firstTz = resolveEffectiveBarTimeZoneId(firstTs, isIntradayBars, exchange, symbol, resolvedAssetClass, exchangeTimezoneName)
+            val lastTz = resolveEffectiveBarTimeZoneId(lastTs, isIntradayBars, exchange, symbol, resolvedAssetClass, exchangeTimezoneName)
+            val y1 = formatWithZone("yyyy", firstTs, firstTz)
+            val y2 = formatWithZone("yyyy", lastTs, lastTz)
+            val d1 = formatWithZone("yyyy-MM-dd", firstTs, firstTz)
+            val d2 = formatWithZone("yyyy-MM-dd", lastTs, lastTz)
+            (y1 != y2) to (d1 != d2)
+        }
+    }
 
     val density = LocalDensity.current
     val axisLabelPx = with(density) { 10.sp.toPx() }
@@ -2807,6 +3006,17 @@ fun RlEquityCurveChart(
             typeface = Typeface.MONOSPACE
         }
     }
+    val xAxisTextPaint = remember(axisLabelPx) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = TextMuted.toArgb()
+            textSize = axisLabelPx
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.MONOSPACE
+        }
+    }
+
+    val stratFinalRet = strategyCurve[curveCount - 1] - 100.0
+    val benchFinalRet = benchmarkCurve[curveCount - 1] - 100.0
 
     Column(
         modifier = modifier
@@ -2821,18 +3031,21 @@ fun RlEquityCurveChart(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(145.dp)
+                .height(if (curveTimestamps.size >= 2) 162.dp else 145.dp)
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val plotW = w * PLOT_AREA_FRACTION
                 val h = size.height
                 if (w < 8f || h < 8f) return@Canvas
-                val minVal = min(strategyCurve.min(), benchmarkCurve.min())
-                val maxVal = max(strategyCurve.max(), benchmarkCurve.max())
+                val bottomPad = if (curveTimestamps.size >= 2) with(density) { 18.dp.toPx() }.coerceAtMost(h * 0.25f) else 0f
+                val chartBottom = (h - bottomPad).coerceAtLeast(24f)
+                val chartH = (chartBottom - 10f).coerceAtLeast(10f)
+                val minVal = min(strategyCurve.take(curveCount).min(), benchmarkCurve.take(curveCount).min())
+                val maxVal = max(strategyCurve.take(curveCount).max(), benchmarkCurve.take(curveCount).max())
                 val range = (maxVal - minVal).coerceAtLeast(0.5)
 
-                fun yFor(v: Double): Float = 10f + (h - 20f) * (1f - ((v - minVal) / range).toFloat())
+                fun yFor(v: Double): Float = 10f + chartH * (1f - ((v - minVal) / range).toFloat())
 
                 if (100.0 in minVal..maxVal) {
                     val baseY = yFor(100.0)
@@ -2849,7 +3062,7 @@ fun RlEquityCurveChart(
                     val y = yFor(lvl)
                     val retPct = lvl - 100.0
                     val minLblY = axisLabelPx + 2f
-                    val maxLblY = (h - 2f).coerceAtLeast(minLblY)
+                    val maxLblY = chartBottom.coerceAtLeast(minLblY)
                     drawContext.canvas.nativeCanvas.drawText(
                         String.format(Locale.US, "%+.1f%%", retPct),
                         plotW + 8f,
@@ -2858,10 +3071,24 @@ fun RlEquityCurveChart(
                     )
                 }
 
+                if (curveTimestamps.size >= 2) {
+                    drawLine(
+                        color = TerminalBorder.copy(alpha = 0.7f),
+                        start = Offset(0f, chartBottom),
+                        end = Offset(plotW, chartBottom),
+                        strokeWidth = 1f
+                    )
+                }
+                drawLine(
+                    color = TerminalBorder.copy(alpha = 0.7f),
+                    start = Offset(plotW, 8f),
+                    end = Offset(plotW, chartBottom),
+                    strokeWidth = 1f
+                )
+
                 benchPath.reset()
                 stratPath.reset()
                 fillPath.reset()
-                val curveCount = min(strategyCurve.size, benchmarkCurve.size)
                 val stepX = plotW / (curveCount - 1).coerceAtLeast(1)
 
                 for (i in 0 until curveCount) {
@@ -2871,7 +3098,7 @@ fun RlEquityCurveChart(
                     if (i == 0) {
                         stratPath.moveTo(x, ys)
                         benchPath.moveTo(x, yb)
-                        fillPath.moveTo(x, h)
+                        fillPath.moveTo(x, chartBottom)
                         fillPath.lineTo(x, ys)
                     } else {
                         stratPath.lineTo(x, ys)
@@ -2879,23 +3106,67 @@ fun RlEquityCurveChart(
                         fillPath.lineTo(x, ys)
                     }
                 }
-                fillPath.lineTo(plotW, h)
+                fillPath.lineTo(plotW, chartBottom)
                 fillPath.close()
 
                 drawPath(
                     path = fillPath,
                     brush = Brush.verticalGradient(
-                        colors = listOf(BullEmerald.copy(alpha = 0.24f), Color.Transparent)
+                        colors = listOf(BullEmerald.copy(alpha = 0.24f), Color.Transparent),
+                        startY = 10f,
+                        endY = chartBottom
                     )
                 )
                 drawPath(benchPath, color = TextMuted.copy(alpha = 0.8f), style = Stroke(2.2f))
                 drawPath(stratPath, color = BullEmerald, style = Stroke(3.0f, cap = StrokeCap.Round))
+
+                if (curveTimestamps.size >= 2) {
+                    val tickIndices = if (curveTimestamps.size <= 3) {
+                        curveTimestamps.indices.toList()
+                    } else {
+                        listOf(0, curveTimestamps.lastIndex / 2, curveTimestamps.lastIndex).distinct()
+                    }
+                    var lastRight = Float.NEGATIVE_INFINITY
+                    tickIndices.forEach { idx ->
+                        val lbl = formatChartAxisDate(
+                            timestampSec = curveTimestamps[idx],
+                            timeframe = effectiveTimeframe,
+                            isIntraday = isIntradayBars,
+                            spanSec = spanSec,
+                            medianSpacingSec = medianSpacingSec,
+                            crossesMultipleYears = crossesMultipleYears,
+                            crossesMultipleDays = crossesMultipleDays,
+                            exchange = exchange,
+                            symbol = symbol,
+                            assetClass = resolvedAssetClass,
+                            exchangeTimezoneName = exchangeTimezoneName
+                        )
+                        val rawX = stepX * idx
+                        val halfW = xAxisTextPaint.measureText(lbl) / 2f
+                        val clampedX = rawX.coerceIn(halfW + 2f, (plotW - halfW - 2f).coerceAtLeast(halfW + 2f))
+                        if (clampedX - halfW >= lastRight + 8f) {
+                            drawContext.canvas.nativeCanvas.drawText(lbl, clampedX, h - 4f, xAxisTextPaint)
+                            lastRight = clampedX + halfW
+                        }
+                    }
+                }
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            ChartLegendDot("RL Q-Policy Equity", BullEmerald)
-            ChartLegendDot("Buy & Hold Benchmark", TextMuted)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            ChartLegendDot(
+                "RL Q-Policy (${String.format(Locale.US, "%+.1f%%", stratFinalRet)})",
+                BullEmerald
+            )
+            ChartLegendDot(
+                "Buy & Hold (${String.format(Locale.US, "%+.1f%%", benchFinalRet)})",
+                TextMuted
+            )
         }
     }
 }

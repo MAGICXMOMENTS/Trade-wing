@@ -1,6 +1,8 @@
 package com.example.data.model
 
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
@@ -616,8 +618,12 @@ private fun resolveStockMarketSchedule(exchange: String, symbol: String): Pair<S
             "Europe/London" to (8 * 60 until 16 * 60 + 30)
 
         ex in setOf("XETR", "FWB", "EURONEXT", "MIL", "BME") ||
-            sym.endsWith(".DE") || sym.endsWith(".PA") || sym in setOf("DAX", "GER40") ->
+            sym.endsWith(".DE") || sym.endsWith(".PA") || sym.endsWith(".MI") || sym.endsWith(".MC") ||
+            sym in setOf("DAX", "GER40") ->
             "Europe/Berlin" to (9 * 60 until 17 * 60 + 30)
+
+        ex == "SIX" || sym.endsWith(".SW") ->
+            "Europe/Zurich" to (9 * 60 until 17 * 60 + 30)
 
         ex == "TSE" || sym.endsWith(".T") || sym in setOf("NI225", "JP225") ->
             "Asia/Tokyo" to (9 * 60 until 15 * 60 + 30)
@@ -625,11 +631,230 @@ private fun resolveStockMarketSchedule(exchange: String, symbol: String): Pair<S
         ex == "HKEX" || sym.endsWith(".HK") || sym == "HSI" ->
             "Asia/Hong_Kong" to (9 * 60 + 30 until 16 * 60)
 
+        ex == "SGX" || sym.endsWith(".SI") ->
+            "Asia/Singapore" to (9 * 60 until 17 * 60)
+
+        ex == "KRX" || sym.endsWith(".KS") || sym.endsWith(".KQ") ->
+            "Asia/Seoul" to (9 * 60 until 15 * 60 + 30)
+
         ex == "ASX" || sym.endsWith(".AX") ->
             "Australia/Sydney" to (10 * 60 until 16 * 60)
 
+        ex == "BCS" || sym.endsWith(".SN") ->
+            "America/Santiago" to (9 * 60 + 30 until 16 * 60)
+
+        ex in setOf("BMV", "BIVA") || sym.endsWith(".MX") ->
+            "America/Mexico_City" to (8 * 60 + 30 until 15 * 60)
+
+        ex in setOf("BMFBOVESPA", "B3") || sym.endsWith(".SA") ->
+            "America/Sao_Paulo" to (10 * 60 until 17 * 60)
+
+        ex == "TSX" || sym.endsWith(".TO") ->
+            "America/Toronto" to (9 * 60 + 30 until 16 * 60)
+
         else ->
             "America/New_York" to (9 * 60 + 30 until 16 * 60)
+    }
+}
+
+fun resolveMarketTimeZoneId(
+    exchange: String = "",
+    symbol: String = "",
+    assetClass: AssetClass = detectAssetClass(symbol, exchange),
+    exchangeTimezoneName: String = ""
+): String {
+    val explicitTz = exchangeTimezoneName.trim()
+    if (explicitTz.isNotBlank()) {
+        if (explicitTz.equals("UTC", ignoreCase = true) || explicitTz.equals("GMT", ignoreCase = true)) {
+            return "UTC"
+        }
+        val parsed = TimeZone.getTimeZone(explicitTz)
+        if (parsed.id != "GMT") {
+            return parsed.id
+        }
+    }
+    return when (assetClass) {
+        AssetClass.CRYPTO -> "UTC"
+        AssetClass.FOREX -> if (isIndianSymbol(exchange, symbol)) "Asia/Kolkata" else "UTC"
+        AssetClass.COMMODITIES, AssetClass.FUTURES -> {
+            val ex = exchange.trim().uppercase()
+            when {
+                ex == "MCX" || ex == "NCDEX" -> "Asia/Kolkata"
+                ex == "EUREX" -> "Europe/Berlin"
+                ex == "OSE" -> "Asia/Tokyo"
+                ex == "SGX" -> "Asia/Singapore"
+                else -> "America/New_York"
+            }
+        }
+        AssetClass.STOCKS, AssetClass.INDICES -> resolveStockMarketSchedule(exchange, symbol).first
+    }
+}
+
+fun resolveEffectiveBarTimeZoneId(
+    timestampSec: Long,
+    isIntraday: Boolean,
+    exchange: String = "",
+    symbol: String = "",
+    assetClass: AssetClass = detectAssetClass(symbol, exchange),
+    exchangeTimezoneName: String = ""
+): String {
+    if (!isIntraday && timestampSec > 0L && (timestampSec % 86_400L) == 0L) {
+        // Daily/weekly/monthly midnight-UTC anchors (TradingView WS, Binance, UTC feeds)
+        // must stay in UTC so negative offsets never shift calendar dates backward 1 day.
+        return "UTC"
+    }
+    return resolveMarketTimeZoneId(exchange, symbol, assetClass, exchangeTimezoneName)
+}
+
+fun formatMarketTimeZoneShort(timeZoneId: String, timestampSec: Long): String {
+    if (timeZoneId == "UTC" || timeZoneId == "GMT" || timeZoneId == "Etc/UTC") return "UTC"
+    val tz = TimeZone.getTimeZone(timeZoneId)
+    val inDst = if (timestampSec > 0L) tz.inDaylightTime(Date(timestampSec * 1000L)) else false
+    return when (tz.id) {
+        "America/New_York", "America/Toronto" -> if (inDst) "EDT" else "EST"
+        "Asia/Kolkata" -> "IST"
+        "Europe/London" -> if (inDst) "BST" else "GMT"
+        "Europe/Berlin", "Europe/Paris", "Europe/Zurich", "Europe/Madrid", "Europe/Rome" ->
+            if (inDst) "CEST" else "CET"
+        "Asia/Tokyo" -> "JST"
+        "Asia/Hong_Kong" -> "HKT"
+        "Asia/Singapore" -> "SGT"
+        "Asia/Seoul" -> "KST"
+        "Australia/Sydney" -> if (inDst) "AEDT" else "AEST"
+        "America/Santiago" -> if (inDst) "CLST" else "CLT"
+        "America/Sao_Paulo" -> "BRT"
+        "America/Mexico_City" -> if (inDst) "CDT" else "CST"
+        else -> tz.getDisplayName(inDst, TimeZone.SHORT, Locale.US)
+    }
+}
+
+fun formatWithZone(pattern: String, timestampSec: Long, timeZoneId: String): String {
+    val fmt = SimpleDateFormat(pattern, Locale.US).apply {
+        timeZone = TimeZone.getTimeZone(timeZoneId)
+    }
+    return fmt.format(Date(timestampSec * 1000L))
+}
+
+fun formatChartHeaderDate(
+    timestampSec: Long,
+    timeframe: ChartTimeframe? = null,
+    isIntraday: Boolean = timeframe?.isIntraday ?: false,
+    medianSpacingSec: Long = 86_400L,
+    exchange: String = "",
+    symbol: String = "",
+    assetClass: AssetClass = detectAssetClass(symbol, exchange),
+    exchangeTimezoneName: String = ""
+): String {
+    val tzId = resolveEffectiveBarTimeZoneId(
+        timestampSec = timestampSec,
+        isIntraday = isIntraday,
+        exchange = exchange,
+        symbol = symbol,
+        assetClass = assetClass,
+        exchangeTimezoneName = exchangeTimezoneName
+    )
+    return when {
+        !isIntraday && timeframe == ChartTimeframe.MAX && medianSpacingSec >= 20L * 86_400L ->
+            formatWithZone("MMM yyyy", timestampSec, tzId)
+        isIntraday -> {
+            val base = formatWithZone("MMM d, HH:mm", timestampSec, tzId)
+            val tzShort = formatMarketTimeZoneShort(tzId, timestampSec)
+            "$base $tzShort"
+        }
+        else -> formatWithZone("MMM d, yyyy", timestampSec, tzId)
+    }
+}
+
+fun formatChartAxisDate(
+    timestampSec: Long,
+    timeframe: ChartTimeframe? = null,
+    isIntraday: Boolean = timeframe?.isIntraday ?: false,
+    spanSec: Long = 0L,
+    medianSpacingSec: Long = 86_400L,
+    crossesMultipleYears: Boolean = false,
+    crossesMultipleDays: Boolean = false,
+    exchange: String = "",
+    symbol: String = "",
+    assetClass: AssetClass = detectAssetClass(symbol, exchange),
+    exchangeTimezoneName: String = ""
+): String {
+    val tzId = resolveEffectiveBarTimeZoneId(
+        timestampSec = timestampSec,
+        isIntraday = isIntraday,
+        exchange = exchange,
+        symbol = symbol,
+        assetClass = assetClass,
+        exchangeTimezoneName = exchangeTimezoneName
+    )
+    val pattern = when {
+        isIntraday -> when {
+            spanSec <= 90_000L && !crossesMultipleDays -> "HH:mm"
+            spanSec <= 21L * 86_400L -> "M/d HH:mm"
+            else -> "MMM d"
+        }
+        timeframe == ChartTimeframe.MAX && medianSpacingSec >= 20L * 86_400L -> when {
+            spanSec <= 180L * 86_400L -> "MMM d"
+            spanSec <= 1_850L * 86_400L || !crossesMultipleYears -> "MMM ''yy"
+            else -> "yyyy"
+        }
+        else -> when {
+            spanSec <= 150L * 86_400L -> "MMM d"
+            spanSec <= 2_100L * 86_400L || timeframe == ChartTimeframe.Y5 || timeframe == ChartTimeframe.Y1 -> "MMM ''yy"
+            else -> "yyyy"
+        }
+    }
+    return formatWithZone(pattern, timestampSec, tzId)
+}
+
+fun formatChartCrosshairAxisDate(
+    timestampSec: Long,
+    timeframe: ChartTimeframe? = null,
+    isIntraday: Boolean = timeframe?.isIntraday ?: false,
+    spanSec: Long = 0L,
+    medianSpacingSec: Long = 86_400L,
+    crossesMultipleDays: Boolean = false,
+    exchange: String = "",
+    symbol: String = "",
+    assetClass: AssetClass = detectAssetClass(symbol, exchange),
+    exchangeTimezoneName: String = ""
+): String {
+    val tzId = resolveEffectiveBarTimeZoneId(
+        timestampSec = timestampSec,
+        isIntraday = isIntraday,
+        exchange = exchange,
+        symbol = symbol,
+        assetClass = assetClass,
+        exchangeTimezoneName = exchangeTimezoneName
+    )
+    val pattern = when {
+        !isIntraday && timeframe == ChartTimeframe.MAX && medianSpacingSec >= 20L * 86_400L -> "MMM ''yy"
+        isIntraday && spanSec <= 90_000L && !crossesMultipleDays -> "HH:mm"
+        isIntraday -> "M/d HH:mm"
+        else -> "MMM d, ''yy"
+    }
+    return formatWithZone(pattern, timestampSec, tzId)
+}
+
+fun formatSignalTimestamp(
+    timestampSec: Long,
+    isIntraday: Boolean,
+    exchange: String = "",
+    symbol: String = "",
+    assetClass: AssetClass = detectAssetClass(symbol, exchange),
+    exchangeTimezoneName: String = ""
+): String {
+    val tzId = resolveEffectiveBarTimeZoneId(
+        timestampSec = timestampSec,
+        isIntraday = isIntraday,
+        exchange = exchange,
+        symbol = symbol,
+        assetClass = assetClass,
+        exchangeTimezoneName = exchangeTimezoneName
+    )
+    return if (isIntraday) {
+        "${formatWithZone("MMM d, HH:mm", timestampSec, tzId)} ${formatMarketTimeZoneShort(tzId, timestampSec)}"
+    } else {
+        formatWithZone("MMM d, yyyy", timestampSec, tzId)
     }
 }
 
@@ -831,7 +1056,8 @@ data class TradingViewQuote(
     val assetClass: AssetClass = AssetClass.STOCKS,
     val tvTicker: String = "",
     val marketSessionStartSec: Long = 0L,
-    val marketSessionEndSec: Long = 0L
+    val marketSessionEndSec: Long = 0L,
+    val exchangeTimezoneName: String = ""
 )
 
 data class SymbolSearchResult(
@@ -1145,7 +1371,8 @@ data class RlPolicyResult(
     val episodesTrained: Int,
     val strategyEquityCurve: List<Double>,
     val benchmarkEquityCurve: List<Double>,
-    val rationale: String
+    val rationale: String,
+    val backtestTimestampsSec: List<Long> = emptyList()
 )
 
 enum class PredictionDirectionVote(val label: String) {
